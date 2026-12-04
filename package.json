@@ -1,6 +1,6 @@
 {
   "name": "antigravity-research-projects",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "Google Antigravity 科研项目管理全宽工作台（MCP App + 自动导入原生 Projects + Sidecar Studio 预览联动）",

@@ -3,6 +3,7 @@ import {
   escapeHtml,
   formatBytes,
   formatDateTime,
+  getOutputSourceMeta,
   getSidecarMarkdownLink,
   sanitizeHtml,
   svgIcon,
@@ -248,6 +249,43 @@ export function renderPreviewDrawer(state) {
   const cls = file ? classifyFile(file.name || file.path, file.category) : { badge: 'FILE', badgeClass: 'ft-code' };
   const canSendMessage = Boolean(state.hostCapabilities?.message);
   const sidecarLink = file ? getSidecarMarkdownLink(file) : '';
+  const detailOutputs = Array.isArray(state.activeDetail?.outputs) ? state.activeDetail.outputs : [];
+  const detailAllFiles = Array.isArray(state.activeDetail?.allFiles) ? state.activeDetail.allFiles : [];
+  const matchedMeta = file?.path
+    ? (detailOutputs.find((f) => f.path === file.path) || detailAllFiles.find((f) => f.path === file.path) || null)
+    : null;
+  const mergedFile = file ? { ...file, ...(matchedMeta || {}) } : null;
+  const isCoreDeliverable = Boolean(
+    mergedFile?.path
+    && (detailOutputs.some((f) => f.path === mergedFile.path) || mergedFile.isManual)
+  );
+  const isMarking = Boolean(mergedFile?.path && state.markingOutputPath === mergedFile.path);
+  const sourceMeta = getOutputSourceMeta(mergedFile);
+  const versionCount = Number(mergedFile?.versionCount || 1);
+  const prevVersions = Array.isArray(mergedFile?.previousVersions) ? mergedFile.previousVersions : [];
+  const provenance = mergedFile?.provenance || null;
+  const provConvId = provenance?.conversationId || '';
+  const provConvTitle = provenance?.conversationTitle || '';
+
+  const provenanceBarHtml = mergedFile
+    ? `<div class="rp-drawer-provenance">
+        <span class="rp-output-source-badge ${escapeHtml(sourceMeta.className)}">${escapeHtml(sourceMeta.label)}</span>
+        ${versionCount > 1 ? `<span class="rp-version-badge" title="同路径共追踪到 ${versionCount} 个版本">v${versionCount}</span>` : ''}
+        ${prevVersions.length > 0 ? `<span class="rp-drawer-prov-text">含 ${prevVersions.length} 个历史版本</span>` : ''}
+        ${provConvTitle ? (
+          provConvId
+            ? `<button
+                type="button"
+                class="rp-drawer-prov-link"
+                data-action="focus-provenance-conv"
+                data-conv-id="${escapeHtml(provConvId)}"
+                title="定位来源对话：${escapeHtml(provConvTitle)}"
+              >来源对话：${escapeHtml(provConvTitle)}</button>`
+            : `<span class="rp-drawer-prov-text" title="${escapeHtml(provConvTitle)}">来源对话：${escapeHtml(provConvTitle)}</span>`
+        ) : ''}
+        ${mergedFile.deliveryState === 'missing' ? '<span class="rp-drawer-prov-warn">文件可能已移动或删除</span>' : ''}
+      </div>`
+    : '';
 
   let bodyHtml = '';
   if (p.loading) {
@@ -302,6 +340,7 @@ export function renderPreviewDrawer(state) {
               ${file?.size ? ` · ${escapeHtml(formatBytes(file.size))}` : ''}
               ${(file?.modifiedAt || file?.mtimeIso || file?.mtimeMs) ? ` · ${escapeHtml(formatDateTime(file.modifiedAt || file.mtimeIso || file.mtimeMs))}` : ''}
             </div>
+            ${provenanceBarHtml}
           </div>
           <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
             <button
@@ -326,6 +365,22 @@ export function renderPreviewDrawer(state) {
         </div>
 
         <div class="rp-drawer-toolbar">
+          ${mergedFile?.path ? `
+            <button
+              type="button"
+              class="rp-btn rp-btn-xs ${isCoreDeliverable ? 'rp-btn-star-active' : 'rp-btn-secondary'}"
+              data-action="toggle-mark-output"
+              data-file-path="${escapeHtml(mergedFile.path)}"
+              data-marked="${isCoreDeliverable ? 'true' : 'false'}"
+              aria-pressed="${isCoreDeliverable ? 'true' : 'false'}"
+              title="${isCoreDeliverable ? '取消标为核心产出' : '标为核心产出'}"
+              ${isMarking ? 'disabled' : ''}
+            >
+              ${svgIcon(isCoreDeliverable ? 'star-filled' : 'star', 12)}
+              <span>${isCoreDeliverable ? '取消核心产出' : '标为核心产出'}</span>
+            </button>
+          ` : ''}
+
           <button
             type="button"
             class="rp-btn rp-btn-xs rp-btn-secondary"

@@ -276,6 +276,15 @@ export function normalizeProject(raw) {
     ? raw.recentConversations
     : (Array.isArray(raw.conversations) ? raw.conversations : []);
   const updatedAt = raw.updatedAt || raw.lastActiveAt || raw.lastActivityAt || raw.modifiedAt || null;
+  const rawProgressSummary = raw.progressSummary && typeof raw.progressSummary === 'object'
+    ? {
+        total: Number(raw.progressSummary.total || 0),
+        done: Number(raw.progressSummary.done || 0),
+        inProgress: Number(raw.progressSummary.inProgress || 0),
+        percent: Number(raw.progressSummary.percent || 0),
+        currentStepTitle: String(raw.progressSummary.currentStepTitle || ''),
+      }
+    : null;
 
   return {
     ...raw,
@@ -301,10 +310,25 @@ export function normalizeProject(raw) {
       : recentConversations.length,
     outputCount: Number.isFinite(Number(raw.outputCount)) ? Number(raw.outputCount) : null,
     recentConversations,
+    progressSummary: rawProgressSummary,
     latestSummary: raw.latestSummary || raw.summary || recentConversations[0]?.title || '',
     updatedAt,
     updatedTs: getTimestamp(updatedAt),
   };
+}
+
+export function getOutputSourceMeta(file) {
+  if (!file) return { label: '自动识别', className: 'source-auto' };
+  if (file.isManual || file.source === 'manual') {
+    return { label: '手动成品', className: 'source-manual' };
+  }
+  if (
+    file.source === 'declared'
+    || (file.provenance && (file.provenance.conversationId || file.provenance.conversationTitle))
+  ) {
+    return { label: '来自对话', className: 'source-conv' };
+  }
+  return { label: '自动识别', className: 'source-auto' };
 }
 
 export function normalizeOutputFile(raw) {
@@ -314,11 +338,32 @@ export function normalizeOutputFile(raw) {
   const meta = classifyFile(name, raw.category || raw.type);
   const modifiedAt = raw.modifiedAt || raw.mtimeIso || raw.mtimeMs || raw.mtime || raw.updatedAt || null;
   const sourceDir = raw.sourceDirName || raw.folderName || (raw.sourceDir ? basename(raw.sourceDir) : '') || basename(filePath.replace(/[\\/][^\\/]+$/, ''));
+  const isManual = Boolean(raw.isManual || raw.source === 'manual');
+  const source = raw.source || (isManual ? 'manual' : 'observed');
+  const provenance = raw.provenance && typeof raw.provenance === 'object'
+    ? {
+        conversationId: raw.provenance.conversationId || '',
+        conversationTitle: raw.provenance.conversationTitle || '',
+        updatedAt: raw.provenance.updatedAt || null,
+      }
+    : ((raw.conversationId || raw.conversationTitle)
+        ? {
+            conversationId: raw.conversationId || '',
+            conversationTitle: raw.conversationTitle || '',
+            updatedAt: raw.updatedAt || null,
+          }
+        : null);
+  const versionCount = Number.isFinite(Number(raw.versionCount)) && Number(raw.versionCount) > 0
+    ? Number(raw.versionCount)
+    : 1;
+  const previousVersions = Array.isArray(raw.previousVersions) ? raw.previousVersions : [];
+  const relPath = raw.relPath || raw.relativePath || '';
 
   return {
     ...raw,
     path: filePath,
     name,
+    title: raw.title || '',
     ext: raw.ext || (name.includes('.') ? name.split('.').pop().toLowerCase() : ''),
     group: meta.group,
     badge: meta.badge,
@@ -328,7 +373,14 @@ export function normalizeOutputFile(raw) {
     modifiedAt,
     modifiedTs: getTimestamp(modifiedAt),
     sourceDirName: sourceDir,
-    relativePath: raw.relativePath || '',
+    relPath,
+    relativePath: relPath,
+    source,
+    isManual,
+    provenance,
+    deliveryState: raw.deliveryState || 'verified',
+    versionCount,
+    previousVersions,
     sidecarMarkdownLink: getSidecarMarkdownLink({ ...raw, path: filePath, name }),
   };
 }
@@ -344,6 +396,16 @@ export function normalizeConversation(raw) {
     .map((f) => (typeof f === 'string' ? normalizeOutputFile({ path: f }) : normalizeOutputFile(f)))
     .filter((f) => f && f.path);
 
+  const hasDeliverables = Array.isArray(raw.deliverables);
+  const deliverables = hasDeliverables
+    ? raw.deliverables
+        .map((f) => (typeof f === 'string' ? normalizeOutputFile({ path: f }) : normalizeOutputFile(f)))
+        .filter((f) => f && f.path)
+    : null;
+  const deliverableCount = Number.isFinite(Number(raw.deliverableCount))
+    ? Number(raw.deliverableCount)
+    : (deliverables ? deliverables.length : outputs.length);
+
   return {
     ...raw,
     id,
@@ -353,6 +415,8 @@ export function normalizeConversation(raw) {
     updatedTs: getTimestamp(updatedAt),
     stepCount: Number.isFinite(Number(raw.stepCount)) ? Number(raw.stepCount) : null,
     outputs,
+    deliverables,
+    deliverableCount,
   };
 }
 
@@ -394,7 +458,9 @@ const ICONS = {
   'search': '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
   'chevron-right': '<path d="m9 6 6 6-6 6"/>',
   'chevron-down': '<path d="m6 9 6 6 6-6"/>',
+  'chevron-up': '<path d="m18 15-6-6-6 6"/>',
   'chevron-left': '<path d="m15 6-6 6 6 6"/>',
+  'arrow-right': '<path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>',
   'sidebar': '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   'chat': '<path d="M5 18.5 4 21l3.6-1.1A8.5 8.5 0 1 0 4 12.5c0 2.1.8 4.1 1 6Z"/>',
   'send': '<path d="M20.5 3.5 10 14"/><path d="m20.5 3.5-6.8 17-3.7-6.5-6.5-3.7 17-6.8Z"/>',
@@ -425,6 +491,9 @@ const ICONS = {
   'link': '<path d="M10 14a4 4 0 0 0 5.66 0l2.83-2.83a4 4 0 1 0-5.66-5.66L11.2 7.1"/><path d="M14 10a4 4 0 0 0-5.66 0l-2.83 2.83a4 4 0 0 0 5.66 5.66l1.6-1.6"/>',
   'zoom-in': '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M11 8v6M8 11h6"/>',
   'info': '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/>',
+  'star': '<path d="m12 3.5 2.55 5.17 5.7.83-4.12 4.02.97 5.68L12 16.52 6.9 19.2l.97-5.68-4.12-4.02 5.7-.83L12 3.5Z"/>',
+  'star-filled': '<path fill="currentColor" d="m12 3.5 2.55 5.17 5.7.83-4.12 4.02.97 5.68L12 16.52 6.9 19.2l.97-5.68-4.12-4.02 5.7-.83L12 3.5Z"/>',
+  'grip': '<circle cx="9" cy="6.5" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6.5" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="17.5" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="17.5" r="1.15" fill="currentColor" stroke="none"/>',
 };
 
 export function svgIcon(name, size = 15, extraClass = '') {

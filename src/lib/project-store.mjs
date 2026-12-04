@@ -31,6 +31,22 @@ export const STAGE_LABELS = Object.freeze({
 
 export const DEFAULT_STAGE = 'analysis';
 
+export const VALID_OVERVIEW_SORTS = Object.freeze([
+  'recent',
+  'name',
+  'conversations',
+  'manual',
+]);
+
+export const DEFAULT_OVERVIEW_SORT = 'recent';
+
+export function normalizeOverviewSort(sort, fallback = DEFAULT_OVERVIEW_SORT) {
+  if (typeof sort === 'string' && VALID_OVERVIEW_SORTS.includes(sort)) {
+    return sort;
+  }
+  return fallback;
+}
+
 function toStoreOptions(dataDirOrOptions) {
   if (typeof dataDirOrOptions === 'string' && dataDirOrOptions.trim()) {
     return { dataDir: dataDirOrOptions.trim() };
@@ -85,9 +101,28 @@ function emptyStore() {
     version: 1,
     researchRoots: null,
     preferredModel: '',
+    pinnedOrder: [],
+    expandedProjectIds: [],
+    projectOrder: [],
+    overviewSort: DEFAULT_OVERVIEW_SORT,
     nativeMeta: {},
     customProjects: {},
   };
+}
+
+function normalizeIdList(ids, maxItems = 200) {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of ids) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 160);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
 }
 
 export function normalizeStage(stage, fallback = DEFAULT_STAGE) {
@@ -213,10 +248,18 @@ export function readProjectStore(options = {}) {
       parsed && typeof parsed.preferredModel === 'string'
         ? parsed.preferredModel.trim().slice(0, 100)
         : '';
+    const pinnedOrder = normalizeIdList(parsed?.pinnedOrder);
+    const expandedProjectIds = normalizeIdList(parsed?.expandedProjectIds);
+    const projectOrder = normalizeIdList(parsed?.projectOrder, 500);
+    const overviewSort = normalizeOverviewSort(parsed?.overviewSort, DEFAULT_OVERVIEW_SORT);
     return {
       version: 1,
       researchRoots,
       preferredModel,
+      pinnedOrder,
+      expandedProjectIds,
+      projectOrder,
+      overviewSort,
       nativeMeta:
         parsed && typeof parsed.nativeMeta === 'object' && parsed.nativeMeta !== null
           ? parsed.nativeMeta
@@ -240,15 +283,100 @@ export function writeProjectStore(store, options = {}) {
     typeof store?.preferredModel === 'string'
       ? store.preferredModel.trim().slice(0, 100)
       : '';
+  const pinnedOrder = normalizeIdList(store?.pinnedOrder);
+  const expandedProjectIds = normalizeIdList(store?.expandedProjectIds);
+  const projectOrder = normalizeIdList(store?.projectOrder, 500);
+  const overviewSort = normalizeOverviewSort(store?.overviewSort, DEFAULT_OVERVIEW_SORT);
   const safeStore = {
     version: 1,
     researchRoots,
     preferredModel,
+    pinnedOrder,
+    expandedProjectIds,
+    projectOrder,
+    overviewSort,
     nativeMeta: store?.nativeMeta || {},
     customProjects: store?.customProjects || {},
   };
   atomicWriteJson(storePath, safeStore);
   return safeStore;
+}
+
+export function getUiState(storeData) {
+  return {
+    pinnedOrder: normalizeIdList(storeData?.pinnedOrder),
+    expandedProjectIds: normalizeIdList(storeData?.expandedProjectIds),
+    projectOrder: normalizeIdList(storeData?.projectOrder, 500),
+    overviewSort: normalizeOverviewSort(storeData?.overviewSort, DEFAULT_OVERVIEW_SORT),
+  };
+}
+
+export function updateUiState(dataDir, patch = {}) {
+  const opts = toStoreOptions(dataDir);
+  const store = readProjectStore(opts);
+  if (patch && patch.pinnedOrder !== undefined) {
+    if (!Array.isArray(patch.pinnedOrder)) {
+      const err = new Error('pinnedOrder must be an array of strings.');
+      err.code = 'EINVAL';
+      throw err;
+    }
+    store.pinnedOrder = normalizeIdList(patch.pinnedOrder);
+  }
+  if (patch && patch.expandedProjectIds !== undefined) {
+    if (!Array.isArray(patch.expandedProjectIds)) {
+      const err = new Error('expandedProjectIds must be an array of strings.');
+      err.code = 'EINVAL';
+      throw err;
+    }
+    store.expandedProjectIds = normalizeIdList(patch.expandedProjectIds);
+  }
+  if (patch && patch.projectOrder !== undefined) {
+    if (!Array.isArray(patch.projectOrder)) {
+      const err = new Error('projectOrder must be an array of strings.');
+      err.code = 'EINVAL';
+      throw err;
+    }
+    store.projectOrder = normalizeIdList(patch.projectOrder, 500);
+  }
+  if (patch && patch.overviewSort !== undefined) {
+    if (
+      typeof patch.overviewSort !== 'string' ||
+      !VALID_OVERVIEW_SORTS.includes(patch.overviewSort)
+    ) {
+      const err = new Error(`Invalid overviewSort: ${String(patch.overviewSort)}`);
+      err.code = 'EINVAL';
+      throw err;
+    }
+    store.overviewSort = patch.overviewSort;
+  }
+  writeProjectStore(store, opts);
+  return getUiState(store);
+}
+
+export function compareProjectsWithPinnedOrder(a, b, pinnedOrder = []) {
+  const aPinned = Boolean(a?.pinned);
+  const bPinned = Boolean(b?.pinned);
+  if (aPinned !== bPinned) return aPinned ? -1 : 1;
+  if (aPinned && bPinned) {
+    const order = Array.isArray(pinnedOrder) ? pinnedOrder : [];
+    const idxA = order.indexOf(a?.id);
+    const idxB = order.indexOf(b?.id);
+    if (idxA !== -1 && idxB !== -1 && idxA !== idxB) {
+      return idxA - idxB;
+    }
+    if (idxA !== -1 && idxB === -1) return -1;
+    if (idxA === -1 && idxB !== -1) return 1;
+    const pA = typeof a?.pinnedAt === 'string' ? a.pinnedAt : '';
+    const pB = typeof b?.pinnedAt === 'string' ? b.pinnedAt : '';
+    if (pA !== pB) return pA && pB ? pA.localeCompare(pB) : pA ? -1 : 1;
+  }
+  return 0;
+}
+
+export function sortProjectsByPinnedOrder(projects = [], pinnedOrder = []) {
+  const list = Array.isArray(projects) ? [...projects] : [];
+  list.sort((a, b) => compareProjectsWithPinnedOrder(a, b, pinnedOrder));
+  return list;
 }
 
 export function getPreferredModel(storeData) {
@@ -456,6 +584,7 @@ export function mergeProjects(nativeProjects = [], store = emptyStore(), options
       isWorkspaceOnly: false,
       isSystemProject: false,
       pinned: Boolean(meta.pinned),
+      pinnedAt: typeof meta.pinnedAt === 'string' && meta.pinnedAt ? meta.pinnedAt : null,
       archived,
       stage,
       description: typeof meta.description === 'string' ? meta.description : '',
@@ -510,6 +639,7 @@ export function mergeProjects(nativeProjects = [], store = emptyStore(), options
       isWorkspaceOnly: Boolean(native.isWorkspaceOnly),
       isSystemProject: isSystem,
       pinned: Boolean(meta.pinned),
+      pinnedAt: typeof meta.pinnedAt === 'string' && meta.pinnedAt ? meta.pinnedAt : null,
       archived,
       stage,
       description: typeof meta.description === 'string' ? meta.description : '',
@@ -555,6 +685,7 @@ export function mergeProjects(nativeProjects = [], store = emptyStore(), options
       isWorkspaceOnly: false,
       isSystemProject: false,
       pinned: Boolean(custom.pinned),
+      pinnedAt: typeof custom.pinnedAt === 'string' && custom.pinnedAt ? custom.pinnedAt : null,
       archived,
       stage,
       description: typeof custom.description === 'string' ? custom.description : '',
@@ -568,6 +699,8 @@ export function mergeProjects(nativeProjects = [], store = emptyStore(), options
     });
   }
 
+  const pinnedOrder = normalizeIdList(store?.pinnedOrder);
+  merged.sort((a, b) => compareProjectsWithPinnedOrder(a, b, pinnedOrder));
   return merged;
 }
 
@@ -640,10 +773,12 @@ export function createCustomProject(input, options = {}) {
   const now = new Date().toISOString();
   const id = `custom-${randomUUID()}`;
 
+  const isPinned = Boolean(input?.pinned);
   const record = {
     id,
     name: name.slice(0, 200),
-    pinned: Boolean(input?.pinned),
+    pinned: isPinned,
+    pinnedAt: isPinned ? now : null,
     archived,
     stage,
     description: typeof input?.description === 'string' ? input.description.slice(0, 2000) : '',
@@ -654,9 +789,14 @@ export function createCustomProject(input, options = {}) {
   };
 
   store.customProjects[id] = record;
+  if (isPinned) {
+    const order = normalizeIdList(store.pinnedOrder);
+    if (!order.includes(id)) order.push(id);
+    store.pinnedOrder = order;
+  }
   writeProjectStore(store, options);
 
-  return mergeProjects([], { nativeMeta: {}, customProjects: { [id]: record } })[0];
+  return mergeProjects([], { nativeMeta: {}, customProjects: { [id]: record }, pinnedOrder: store.pinnedOrder })[0];
 }
 
 export function updateProjectMeta(projectId, patch = {}, options = {}) {
@@ -678,7 +818,21 @@ export function updateProjectMeta(projectId, patch = {}, options = {}) {
     if (nextName !== undefined && nextName.length > 0) {
       current.name = nextName.slice(0, 200);
     }
-    if (typeof patch.pinned === 'boolean') current.pinned = patch.pinned;
+    if (typeof patch.pinned === 'boolean') {
+      const wasPinned = Boolean(current.pinned);
+      current.pinned = patch.pinned;
+      if (patch.pinned) {
+        if (!wasPinned || !current.pinnedAt) {
+          current.pinnedAt = now;
+        }
+        const order = normalizeIdList(store.pinnedOrder);
+        if (!order.includes(id)) order.push(id);
+        store.pinnedOrder = order;
+      } else {
+        current.pinnedAt = null;
+        store.pinnedOrder = normalizeIdList(store.pinnedOrder).filter((pid) => pid !== id);
+      }
+    }
     if (typeof patch.description === 'string') {
       current.description = patch.description.slice(0, 2000);
     }
@@ -718,6 +872,7 @@ export function updateProjectMeta(projectId, patch = {}, options = {}) {
 
   const current = {
     pinned: false,
+    pinnedAt: null,
     archived: false,
     stage: DEFAULT_STAGE,
     description: '',
@@ -727,7 +882,21 @@ export function updateProjectMeta(projectId, patch = {}, options = {}) {
     ...(store.nativeMeta[id] || {}),
   };
 
-  if (typeof patch.pinned === 'boolean') current.pinned = patch.pinned;
+  if (typeof patch.pinned === 'boolean') {
+    const wasPinned = Boolean(current.pinned);
+    current.pinned = patch.pinned;
+    if (patch.pinned) {
+      if (!wasPinned || !current.pinnedAt) {
+        current.pinnedAt = now;
+      }
+      const order = normalizeIdList(store.pinnedOrder);
+      if (!order.includes(id)) order.push(id);
+      store.pinnedOrder = order;
+    } else {
+      current.pinnedAt = null;
+      store.pinnedOrder = normalizeIdList(store.pinnedOrder).filter((pid) => pid !== id);
+    }
+  }
   if (typeof patch.description === 'string') {
     current.description = patch.description.slice(0, 2000);
   }
@@ -770,6 +939,9 @@ export function deleteCustomProject(projectId, options = {}) {
     throw new Error('只能删除自定义科研项目，原生 Antigravity 项目为只读不可删除。');
   }
   delete store.customProjects[id];
+  store.pinnedOrder = normalizeIdList(store.pinnedOrder).filter((pid) => pid !== id);
+  store.expandedProjectIds = normalizeIdList(store.expandedProjectIds).filter((pid) => pid !== id);
+  store.projectOrder = normalizeIdList(store.projectOrder, 500).filter((pid) => pid !== id);
   writeProjectStore(store, options);
   return { deletedId: id };
 }

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -8,6 +8,7 @@ import { loadAutomations, matchAutomationsForProject } from './lib/automations.m
 import {
   buildSidecarLinks,
   createConversationViaBridge,
+  enrichConversationsWithDeliverables,
   getBridgeStatus,
   getConversationsForProject,
   getDefaultBrainDir,
@@ -16,6 +17,11 @@ import {
 import { loadNativeProjects } from './lib/native-projects.mjs';
 import { listAvailableModels } from './lib/models.mjs';
 import {
+  markOutputManual,
+  readOutputsIndex,
+  unmarkOutput,
+} from './lib/outputs-index.mjs';
+import {
   detectPreviewCapabilities,
   generateFilePreview,
   openLocalPath,
@@ -23,10 +29,13 @@ import {
 import {
   addExtraFolder,
   addResearchRoot,
+  compareProjectsWithPinnedOrder,
   createCustomProject,
+  DEFAULT_OVERVIEW_SORT,
   deleteCustomProject,
   getEffectiveResearchRoots,
   getPreferredModel,
+  getUiState,
   mergeProjects,
   readProjectStore,
   removeExtraFolder,
@@ -36,14 +45,21 @@ import {
   setPreferredModel,
   STAGE_LABELS,
   updateProjectMeta,
+  updateUiState,
+  VALID_OVERVIEW_SORTS,
   VALID_STAGES,
 } from './lib/project-store.mjs';
+import {
+  readProjectProgress,
+  readProjectProgressSummary,
+  updateProjectProgress,
+} from './lib/progress.mjs';
 import { scanResearchRootProjects } from './lib/research-roots.mjs';
 import {
   assertPathInProject,
+  buildProjectOutputsView,
   readInstructions,
   readMemory,
-  scanProjectOutputs,
   updateMemory,
   writeInstructions,
 } from './lib/workspace-docs.mjs';
@@ -73,6 +89,7 @@ const OPEN_VIEW_META = {
 };
 
 const STAGE_ENUM = z.enum(VALID_STAGES);
+const OVERVIEW_SORT_ENUM = z.enum(VALID_OVERVIEW_SORTS);
 
 function resolveRuntimeConfig(overrides = {}) {
   return {
@@ -142,6 +159,7 @@ function findProjectInSnapshot(snapshot, projectId) {
 function loadMergedProjectSnapshot(cfg) {
   const nativeProjects = loadNativeProjects(cfg);
   const store = readProjectStore(cfg);
+  const uiState = getUiState(store);
   const researchRoots = getEffectiveResearchRoots(store);
   const researchDirProjects = scanResearchRootProjects(researchRoots);
   const merged = mergeProjects(nativeProjects, store, { researchDirProjects });
@@ -184,6 +202,14 @@ function loadMergedProjectSnapshot(cfg) {
       outputCount: c.outputCount,
     }));
 
+    const progressSummary = readProjectProgressSummary({
+      primaryFolder: project.primaryFolder,
+      dataDir: cfg.dataDir,
+      projectId: project.id,
+      conversations: convs,
+      brainDir: cfg.brainDir,
+    });
+
     return {
       ...project,
       folders,
@@ -201,11 +227,13 @@ function loadMergedProjectSnapshot(cfg) {
       hasAgentsMd,
       hasResearchMemory,
       automationCount: matchedAutomations.length,
+      progressSummary,
     };
   });
 
   enriched.sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    const pinDiff = compareProjectsWithPinnedOrder(a, b, uiState.pinnedOrder);
+    if (pinDiff !== 0) return pinDiff;
     const tA = a.latestActivityTime || '';
     const tB = b.latestActivityTime || '';
     if (tA !== tB) return tB.localeCompare(tA);
@@ -216,6 +244,10 @@ function loadMergedProjectSnapshot(cfg) {
     projects: enriched,
     researchRoots,
     preferredModel: getPreferredModel(store),
+    pinnedOrder: uiState.pinnedOrder,
+    expandedProjectIds: uiState.expandedProjectIds,
+    projectOrder: uiState.projectOrder,
+    overviewSort: uiState.overviewSort,
     convData,
     automations,
   };
@@ -266,6 +298,16 @@ function buildBootstrapPayload(snapshot, bridgeStatus, caps, options = {}) {
     researchRoots: snapshot.researchRoots || [],
     availableModels: Array.isArray(options.availableModels) ? options.availableModels : [],
     preferredModel: typeof snapshot.preferredModel === 'string' ? snapshot.preferredModel : '',
+    pinnedOrder: Array.isArray(snapshot.pinnedOrder) ? snapshot.pinnedOrder : [],
+    expandedProjectIds: Array.isArray(snapshot.expandedProjectIds)
+      ? snapshot.expandedProjectIds
+      : [],
+    projectOrder: Array.isArray(snapshot.projectOrder) ? snapshot.projectOrder : [],
+    overviewSort:
+      typeof snapshot.overviewSort === 'string' &&
+      VALID_OVERVIEW_SORTS.includes(snapshot.overviewSort)
+        ? snapshot.overviewSort
+        : DEFAULT_OVERVIEW_SORT,
     counts,
     projects: filtered,
     totalProjectCount: snapshot.projects.length,
@@ -281,29 +323,148 @@ function buildBootstrapPayload(snapshot, bridgeStatus, caps, options = {}) {
   };
 }
 
-function buildProjectDetailPayload(projectId, snapshot, bridgeStatus, caps, cfg, outputLimit = 80) {
+function getProjectFolderPaths(project) {
+  return (project?.folders || []).map((f) => f?.path).filter((p) => typeof p === 'string' && p.trim());
+}
+
+function computeRelPathInProject(verifiedPath, project) {
+  let bestRel = null;
+  for (const folder of project?.folders || []) {
+    if (!folder?.path) continue;
+    try {
+      const realRoot = realpathSync(resolve(folder.path));
+      const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+      if (verifiedPath === realRoot || verifiedPath.startsWith(prefix)) {
+        const rel = relative(realRoot, verifiedPath).replace(/\\/g, '/');
+        if (rel && (!bestRel || rel.length < bestRel.length)) {
+          bestRel = rel;
+        }
+      }
+    } catch {
+      // ignore invalid folder
+    }
+  }
+  return bestRel || basename(verifiedPath);
+}
+
+function buildProjectContextSummary(project, instructions, memory, automations, progress = null) {
+  const instructionsText = typeof instructions?.content === 'string' ? instructions.content.trim() : '';
+  const stats = progress?.stats || null;
+  return {
+    folderCount: Array.isArray(project?.folders) ? project.folders.length : 0,
+    hasInstructions: Boolean(instructions?.exists && instructionsText.length > 0),
+    instructionsChars: instructionsText.length,
+    memoryCount: Array.isArray(memory?.entries) ? memory.entries.length : 0,
+    automationCount: Array.isArray(automations) ? automations.length : 0,
+    progressDone: typeof stats?.done === 'number' ? stats.done : 0,
+    progressTotal: typeof stats?.total === 'number' ? stats.total : 0,
+    currentStepTitle: typeof stats?.currentStepTitle === 'string' ? stats.currentStepTitle : '',
+  };
+}
+
+function buildProjectContextBlock(project, instructions, memory, progress = null) {
+  const lines = ['[项目上下文]', `项目名称：${project.name}`];
+  const folderPaths = getProjectFolderPaths(project);
+  if (folderPaths.length > 0) {
+    lines.push('课题目录：');
+    for (const fp of folderPaths) {
+      lines.push(`- ${fp}`);
+    }
+  }
+  const stats = progress?.stats;
+  if (stats && stats.total > 0) {
+    const currentLabel = stats.currentStepTitle || '全部完成';
+    lines.push(`- 当前推进进度：已完成 ${stats.done}/${stats.total} 步（当前：${currentLabel}）`);
+  }
+  const rawIns = typeof instructions?.content === 'string' ? instructions.content.trim() : '';
+  if (instructions?.exists && rawIns.length > 0) {
+    const excerpt = rawIns.length > 800 ? `${rawIns.slice(0, 800)}…` : rawIns;
+    lines.push('项目指令摘要（AGENTS.md）：');
+    lines.push(excerpt);
+  }
+  const entries = Array.isArray(memory?.entries) ? memory.entries : [];
+  if (entries.length > 0) {
+    const recent = entries.slice(-8);
+    lines.push(`近期科研记忆（最近 ${recent.length} 条）：`);
+    for (const entry of recent) {
+      const dateStr = entry.date ? `[${entry.date}] ` : '';
+      const tagStr = entry.tag ? `[${entry.tag}] ` : '';
+      lines.push(`- ${dateStr}${tagStr}${entry.text}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatConversationForClient(conv) {
+  const deliverables = Array.isArray(conv?.deliverables) ? conv.deliverables : [];
+  return {
+    ...conv,
+    updatedAt: conv.lastModifiedTime,
+    summary: conv.preview,
+    deliverables,
+    deliverableCount:
+      typeof conv?.deliverableCount === 'number' ? conv.deliverableCount : deliverables.length,
+  };
+}
+
+function buildProjectDetailPayload(
+  projectId,
+  snapshot,
+  bridgeStatus,
+  caps,
+  cfg,
+  options = {}
+) {
   const project = findProjectInSnapshot(snapshot, projectId);
   if (!project) {
     return null;
   }
 
-  const conversations = getConversationsForProject(project, snapshot.convData).map((c) => ({
-    ...c,
-    updatedAt: c.lastModifiedTime,
-    summary: c.preview,
-  }));
+  const normalizedOptions =
+    typeof options === 'number' ? { outputLimit: options, includeAllFiles: true } : options || {};
+  const outputLimit =
+    Number.isInteger(normalizedOptions.outputLimit) && normalizedOptions.outputLimit > 0
+      ? normalizedOptions.outputLimit
+      : 80;
+  const includeAllFiles = normalizedOptions.includeAllFiles !== false;
 
-  const brainOutputs = conversations.flatMap((c) => c.outputs || []);
-  const scanned = scanProjectOutputs(project.folders, brainOutputs, { limit: outputLimit });
-  const outputs = scanned.items.map((item) => ({
-    ...item,
-    modifiedAt: item.mtimeIso,
-    sourceDirName: item.rootFolder ? basename(item.rootFolder) : '',
-  }));
+  const outputsIndex = readOutputsIndex(cfg.dataDir, project.id);
+  const folderRoots = getProjectFolderPaths(project);
+  const conversations = getConversationsForProject(project, snapshot.convData, {
+    enrichDeliverables: true,
+    brainDir: cfg.brainDir,
+    allowedRoots: folderRoots,
+    outputsIndex,
+    maxItems: 6,
+  }).map(formatConversationForClient);
+
+  const outputsView = buildProjectOutputsView({
+    dataDir: cfg.dataDir,
+    projectId: project.id,
+    folders: project.folders,
+    conversations,
+    limit: outputLimit,
+    allFilesLimit: 120,
+    includeAllFiles,
+  });
 
   const instructions = readInstructions(project.primaryFolder);
   const memory = readMemory(project.primaryFolder, project.id, cfg);
   const automations = matchAutomationsForProject(project, snapshot.automations);
+  const progress = readProjectProgress({
+    primaryFolder: project.primaryFolder,
+    dataDir: cfg.dataDir,
+    projectId: project.id,
+    conversations,
+    brainDir: cfg.brainDir,
+  });
+  const contextSummary = buildProjectContextSummary(
+    project,
+    instructions,
+    memory,
+    automations,
+    progress
+  );
   const decoratedBridge = decorateBridgeStatus(bridgeStatus);
   const decoratedCaps = decorateCapabilities(caps);
 
@@ -311,12 +472,19 @@ function buildProjectDetailPayload(projectId, snapshot, bridgeStatus, caps, cfg,
     ok: true,
     project: {
       ...project,
-      outputCount: scanned.totalFound,
+      outputCount: outputsView.outputsMeta.deliverableCount,
+      totalFileCount: outputsView.outputsMeta.totalFound,
+      progressSummary: progress.stats,
     },
     conversations,
-    outputs,
-    totalOutputsFound: scanned.totalFound,
-    outputsTruncated: scanned.truncated,
+    outputs: outputsView.deliverables,
+    allFiles: outputsView.allFiles,
+    outputsMeta: outputsView.outputsMeta,
+    totalOutputsFound: outputsView.outputsMeta.totalFound,
+    outputsTruncated: outputsView.truncated,
+    allFilesTruncated: outputsView.allFilesTruncated,
+    progress,
+    contextSummary,
     instructions,
     memory,
     automations,
@@ -342,7 +510,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
   const cfg = resolveRuntimeConfig(configOverrides);
   const server = new McpServer({
     name: 'antigravity-research-projects',
-    version: '1.0.0',
+    version: '1.1.0',
   });
 
   server.registerResource(
@@ -453,27 +621,24 @@ export function createResearchProjectsServer(configOverrides = {}) {
     'rp_get_project_detail',
     {
       title: '读取单个科研项目详情',
-      description: '返回项目的历史对话、多目录与对话产出文件、AGENTS.md 指令、科研记忆和定时任务。',
+      description: '返回项目的历史对话（含精准交付胶囊）、核心交付物与全部文件、AGENTS.md 指令、科研记忆、上下文摘要和定时任务。',
       inputSchema: {
         projectId: z.string().min(1),
         outputLimit: z.number().int().min(1).max(300).optional(),
+        includeAllFiles: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async ({ projectId, outputLimit }) => {
+    async ({ projectId, outputLimit, includeAllFiles }) => {
       const snapshot = loadMergedProjectSnapshot(cfg);
       const [bridgeStatus, caps] = await Promise.all([
         getBridgeStatus(cfg),
         Promise.resolve(detectPreviewCapabilities(cfg)),
       ]);
-      const detail = buildProjectDetailPayload(
-        projectId,
-        snapshot,
-        bridgeStatus,
-        caps,
-        cfg,
-        outputLimit ?? 80
-      );
+      const detail = buildProjectDetailPayload(projectId, snapshot, bridgeStatus, caps, cfg, {
+        outputLimit: outputLimit ?? 80,
+        includeAllFiles: includeAllFiles !== false,
+      });
       if (!detail) {
         return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
       }
@@ -839,7 +1004,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
     'rp_create_conversation',
     {
       title: '在指定科研项目中新建对话',
-      description: '通过本地安全桥接在指定原生科研项目中创建新对话，并可附带聚焦文档与 Sidecar Studio 预览胶囊。',
+      description: '通过本地安全桥接在指定原生科研项目中创建新对话，默认自动注入项目目录、AGENTS.md 指令摘要与近期科研记忆，并可附带聚焦文档与 Sidecar Studio 预览胶囊。',
       inputSchema: {
         projectId: z.string().optional(),
         title: z.string().max(200).optional(),
@@ -849,6 +1014,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
         focusFilePath: z.string().optional(),
         focusFile: z.string().optional(),
         withSidecarPreviewHint: z.boolean().optional(),
+        injectProjectContext: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -861,6 +1027,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
       focusFilePath,
       focusFile,
       withSidecarPreviewHint,
+      injectProjectContext,
     }) => {
       try {
         const snapshot = loadMergedProjectSnapshot(cfg);
@@ -874,10 +1041,13 @@ export function createResearchProjectsServer(configOverrides = {}) {
         let focusSidecarLink = null;
         const rawFocus = (focusFilePath || focusFile || '').trim();
 
+        const projectConversations = project
+          ? getConversationsForProject(project, snapshot.convData)
+          : [];
+
         if (rawFocus) {
           if (project) {
-            const conversations = getConversationsForProject(project, snapshot.convData);
-            const allowedRoots = getAllowedRootsForProject(project, conversations, cfg);
+            const allowedRoots = getAllowedRootsForProject(project, projectConversations, cfg);
             verifiedFocusPath = assertPathInProject(rawFocus, allowedRoots);
           } else {
             verifiedFocusPath = resolve(rawFocus);
@@ -907,11 +1077,44 @@ export function createResearchProjectsServer(configOverrides = {}) {
           }
         }
 
-        if (project && !targetNativeProjectId) {
-          const folderHint = project.primaryFolder ? `（本地目录：${project.primaryFolder}）` : '';
-          const label = project.source === 'research_dir' ? '科研课题' : '自定义科研项目';
-          const prefix = `[${label}：${project.name}${folderHint}]`;
-          finalPrompt = finalPrompt ? `${prefix}\n\n${finalPrompt}` : prefix;
+        let contextSummary = null;
+        let contextInjected = false;
+        if (project) {
+          const instructions = readInstructions(project.primaryFolder);
+          const memory = readMemory(project.primaryFolder, project.id, cfg);
+          const automations = matchAutomationsForProject(project, snapshot.automations);
+          const progress = readProjectProgress({
+            primaryFolder: project.primaryFolder,
+            dataDir: cfg.dataDir,
+            projectId: project.id,
+            conversations: projectConversations,
+            brainDir: cfg.brainDir,
+          });
+          contextSummary = buildProjectContextSummary(
+            project,
+            instructions,
+            memory,
+            automations,
+            progress
+          );
+
+          if (injectProjectContext !== false) {
+            if (!finalPrompt.includes('[项目上下文]')) {
+              const contextBlock = buildProjectContextBlock(
+                project,
+                instructions,
+                memory,
+                progress
+              );
+              finalPrompt = finalPrompt ? `${contextBlock}\n\n${finalPrompt}` : contextBlock;
+              contextInjected = true;
+            }
+          } else if (!targetNativeProjectId) {
+            const folderHint = project.primaryFolder ? `（本地目录：${project.primaryFolder}）` : '';
+            const label = project.source === 'research_dir' ? '科研课题' : '自定义科研项目';
+            const prefix = `[${label}：${project.name}${folderHint}]`;
+            finalPrompt = finalPrompt ? `${prefix}\n\n${finalPrompt}` : prefix;
+          }
         }
 
         const cleanTitle = typeof title === 'string' ? title.trim() : '';
@@ -937,6 +1140,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         }
 
         const result = await createConversationViaBridge(bridgePayload, cfg);
+        const openHint = result.ok
+          ? '已创建新对话，如主窗口未自动切换请在左侧原生项目栏点开'
+          : 'Sidecar 桥接未就绪，请复制下方提示词并在左侧原生项目栏新建对话';
         const out = {
           ...result,
           focusFilePath: verifiedFocusPath,
@@ -944,7 +1150,10 @@ export function createResearchProjectsServer(configOverrides = {}) {
           sidecarMarkdownLink: focusSidecarLink,
           fallbackPrompt: finalPrompt,
           composedPrompt: finalPrompt,
-          hint: result.error || null,
+          contextSummary,
+          contextInjected,
+          openHint,
+          hint: result.error || openHint,
         };
         if (!result.ok) {
           return {
@@ -1035,6 +1244,255 @@ export function createResearchProjectsServer(configOverrides = {}) {
         return toolErrorResult(`不支持的操作类型：${action}`, 'EINVAL');
       } catch (err) {
         return toolErrorResult(err instanceof Error ? err.message : String(err));
+      }
+    }
+  );
+
+  // 14. rp_mark_output
+  server.registerTool(
+    'rp_mark_output',
+    {
+      title: '标记或取消核心科研产出',
+      description: '严格校验文件路径归属项目后，手动标为或取消标为核心产出文档，并返回刷新后的产出视图。',
+      inputSchema: {
+        projectId: z.string().min(1),
+        filePath: z.string().min(1).optional(),
+        path: z.string().min(1).optional(),
+        action: z.enum(['mark', 'unmark']),
+        title: z.string().max(200).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ projectId, filePath, path: altPath, action, title }) => {
+      try {
+        const targetPath = (filePath || altPath || '').trim();
+        if (!targetPath) {
+          return toolErrorResult('filePath 不能为空。', 'EINVAL');
+        }
+        const snapshot = loadMergedProjectSnapshot(cfg);
+        const project = findProjectInSnapshot(snapshot, projectId);
+        if (!project) {
+          return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
+        }
+        const rawConversations = getConversationsForProject(project, snapshot.convData);
+        const allowedRoots = getAllowedRootsForProject(project, rawConversations, cfg);
+        const verifiedPath = assertPathInProject(targetPath, allowedRoots);
+
+        if (action === 'mark') {
+          const relPath = computeRelPathInProject(verifiedPath, project);
+          markOutputManual(
+            cfg.dataDir,
+            project.id,
+            { path: verifiedPath, relPath },
+            { title }
+          );
+        } else {
+          unmarkOutput(cfg.dataDir, project.id, verifiedPath);
+        }
+
+        const outputsIndex = readOutputsIndex(cfg.dataDir, project.id);
+        const folderRoots = getProjectFolderPaths(project);
+        const conversations = getConversationsForProject(project, snapshot.convData, {
+          enrichDeliverables: true,
+          brainDir: cfg.brainDir,
+          allowedRoots: folderRoots,
+          outputsIndex,
+          maxItems: 6,
+        }).map(formatConversationForClient);
+
+        const outputsView = buildProjectOutputsView({
+          dataDir: cfg.dataDir,
+          projectId: project.id,
+          folders: project.folders,
+          conversations,
+          limit: 120,
+          allFilesLimit: 120,
+          includeAllFiles: true,
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: action === 'mark' ? '已标为核心产出' : '已取消核心产出标记',
+            },
+          ],
+          structuredContent: {
+            ok: true,
+            action,
+            filePath: verifiedPath,
+            outputs: outputsView.deliverables,
+            allFiles: outputsView.allFiles,
+            outputsMeta: outputsView.outputsMeta,
+          },
+        };
+      } catch (err) {
+        return toolErrorResult(
+          err instanceof Error ? err.message : String(err),
+          err?.code || 'MARK_OUTPUT_ERROR'
+        );
+      }
+    }
+  );
+
+  // 15. rp_list_project_convs
+  server.registerTool(
+    'rp_list_project_convs',
+    {
+      title: '分页读取项目关联对话',
+      description: '供侧栏置顶项目展开时按需分页懒加载旗下关联对话与精准交付胶囊。',
+      inputSchema: {
+        projectId: z.string().min(1),
+        limit: z.number().int().min(1).max(100).optional(),
+        offset: z.number().int().min(0).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ projectId, limit = 10, offset = 0 }) => {
+      try {
+        const snapshot = loadMergedProjectSnapshot(cfg);
+        const project = findProjectInSnapshot(snapshot, projectId);
+        if (!project) {
+          return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
+        }
+        const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
+        const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
+
+        const allConvs = getConversationsForProject(project, snapshot.convData);
+        const total = allConvs.length;
+        const pageSlice = allConvs.slice(safeOffset, safeOffset + safeLimit);
+        const outputsIndex = readOutputsIndex(cfg.dataDir, project.id);
+        const folderRoots = getProjectFolderPaths(project);
+        const enrichedPage = enrichConversationsWithDeliverables(pageSlice, {
+          brainDir: cfg.brainDir,
+          allowedRoots: folderRoots,
+          outputsIndex,
+          maxItems: 6,
+          maxConversationsToScan: safeLimit,
+        }).map(formatConversationForClient);
+
+        const hasMore = safeOffset + enrichedPage.length < total;
+        return {
+          content: [{ type: 'text', text: `已加载 ${enrichedPage.length} / ${total} 条项目对话` }],
+          structuredContent: {
+            ok: true,
+            projectId: project.id,
+            conversations: enrichedPage,
+            total,
+            limit: safeLimit,
+            offset: safeOffset,
+            hasMore,
+          },
+        };
+      } catch (err) {
+        return toolErrorResult(
+          err instanceof Error ? err.message : String(err),
+          err?.code || 'LIST_CONVS_ERROR'
+        );
+      }
+    }
+  );
+
+  // 16. rp_update_ui_state
+  server.registerTool(
+    'rp_update_ui_state',
+    {
+      title: '持久化侧栏与总览视图排序状态',
+      description:
+        '保存侧栏置顶项目拖拽排序（pinnedOrder）、展开状态（expandedProjectIds）、总览卡片自定义排序（projectOrder）及排序模式（overviewSort）。',
+      inputSchema: {
+        pinnedOrder: z.array(z.string()).optional(),
+        expandedProjectIds: z.array(z.string()).optional(),
+        projectOrder: z.array(z.string()).max(500).optional(),
+        overviewSort: OVERVIEW_SORT_ENUM.optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ pinnedOrder, expandedProjectIds, projectOrder, overviewSort } = {}) => {
+      try {
+        const uiState = updateUiState(cfg.dataDir, {
+          pinnedOrder,
+          expandedProjectIds,
+          projectOrder,
+          overviewSort,
+        });
+        return {
+          content: [{ type: 'text', text: '已保存视图状态' }],
+          structuredContent: {
+            ok: true,
+            pinnedOrder: uiState.pinnedOrder,
+            expandedProjectIds: uiState.expandedProjectIds,
+            projectOrder: uiState.projectOrder,
+            overviewSort: uiState.overviewSort,
+          },
+        };
+      } catch (err) {
+        return toolErrorResult(
+          err instanceof Error ? err.message : String(err),
+          err?.code || 'UPDATE_UI_STATE_ERROR'
+        );
+      }
+    }
+  );
+
+  // 17. rp_manage_progress
+  server.registerTool(
+    'rp_manage_progress',
+    {
+      title: '管理项目推进进度清单',
+      description: '读取、增删改排序、切换状态、套用科研模板或从近期对话 update_steps 同步项目推进进度。',
+      inputSchema: {
+        projectId: z.string().min(1),
+        action: z.enum([
+          'get',
+          'add',
+          'toggle',
+          'set_status',
+          'edit',
+          'delete',
+          'move',
+          'apply_template',
+          'sync_from_conversation',
+          'clear',
+        ]),
+        stepId: z.string().optional(),
+        title: z.string().max(200).optional(),
+        status: z.string().optional(),
+        direction: z.enum(['up', 'down']).optional(),
+        templateId: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ projectId, action, stepId, title, status, direction, templateId }) => {
+      try {
+        const snapshot = loadMergedProjectSnapshot(cfg);
+        const project = findProjectInSnapshot(snapshot, projectId);
+        if (!project) {
+          return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
+        }
+        const conversations = getConversationsForProject(project, snapshot.convData);
+        const progress = updateProjectProgress(
+          {
+            primaryFolder: project.primaryFolder,
+            dataDir: cfg.dataDir,
+            projectId: project.id,
+            conversations,
+            brainDir: cfg.brainDir,
+          },
+          { action, stepId, title, status, direction, templateId }
+        );
+        return {
+          content: [{ type: 'text', text: '项目推进进度已更新' }],
+          structuredContent: {
+            ok: true,
+            progress,
+          },
+        };
+      } catch (err) {
+        return toolErrorResult(
+          err instanceof Error ? err.message : String(err),
+          err?.code || 'MANAGE_PROGRESS_ERROR'
+        );
       }
     }
   );

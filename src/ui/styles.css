@@ -866,6 +866,7 @@ select:focus-visible {
 }
 
 .rp-project-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -876,13 +877,119 @@ select:focus-visible {
   border: 1px solid var(--rp-border);
   box-shadow: var(--rp-shadow-sm);
   cursor: pointer;
-  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
 }
 
 .rp-project-card:hover {
   transform: translateY(-1px);
   box-shadow: var(--rp-shadow-md);
   border-color: var(--rp-border-strong);
+}
+
+.rp-card-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.rp-card-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--rp-radius-sm);
+  color: var(--rp-text-tertiary);
+  opacity: 0.52;
+  cursor: grab;
+  user-select: none;
+  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.rp-card:hover .rp-card-drag-handle,
+.rp-project-card:hover .rp-card-drag-handle {
+  opacity: 0.9;
+}
+
+.rp-card-drag-handle:hover {
+  background: var(--rp-hover);
+  color: var(--rp-text-primary);
+  opacity: 1;
+}
+
+.rp-card-drag-handle:active {
+  cursor: grabbing;
+  background: var(--rp-active);
+  color: var(--rp-ring);
+}
+
+.rp-card.is-dragging,
+.rp-project-card.is-dragging {
+  opacity: 0.44;
+  transform: scale(0.975);
+  border-style: dashed;
+  border-color: var(--rp-ring);
+  box-shadow: none;
+  cursor: grabbing;
+}
+
+.rp-card.drag-over-before,
+.rp-card.drag-over-after,
+.rp-project-card.drag-over-before,
+.rp-project-card.drag-over-after {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22), var(--rp-shadow-md);
+}
+
+:root[data-theme="dark"] .rp-card.drag-over-before,
+:root[data-theme="dark"] .rp-card.drag-over-after,
+:root.dark .rp-card.drag-over-before,
+:root.dark .rp-card.drag-over-after,
+:root[data-theme="dark"] .rp-project-card.drag-over-before,
+:root[data-theme="dark"] .rp-project-card.drag-over-after,
+:root.dark .rp-project-card.drag-over-before,
+:root.dark .rp-project-card.drag-over-after {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.28), var(--rp-shadow-md);
+}
+
+.rp-card.drag-over-before::before,
+.rp-card.drag-over-after::after,
+.rp-project-card.drag-over-before::before,
+.rp-project-card.drag-over-after::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  width: 4px;
+  border-radius: 999px;
+  background: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.rp-card.drag-over-before::before,
+.rp-project-card.drag-over-before::before {
+  left: -9px;
+}
+
+.rp-card.drag-over-after::after,
+.rp-project-card.drag-over-after::after {
+  right: -9px;
+}
+
+:root[data-theme="dark"] .rp-card.drag-over-before::before,
+:root[data-theme="dark"] .rp-card.drag-over-after::after,
+:root.dark .rp-card.drag-over-before::before,
+:root.dark .rp-card.drag-over-after::after,
+:root[data-theme="dark"] .rp-project-card.drag-over-before::before,
+:root[data-theme="dark"] .rp-project-card.drag-over-after::after,
+:root.dark .rp-project-card.drag-over-before::before,
+:root.dark .rp-project-card.drag-over-after::after {
+  background: #60a5fa;
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.22);
 }
 
 .rp-card-head {
@@ -1092,7 +1199,30 @@ select:focus-visible {
 
 /* Composer Card */
 .rp-composer {
-  padding: 15px 16px;
+  padding: 15px 16px 14px;
+  background: #ffffff;
+  border: 1.5px solid rgba(28, 27, 25, 0.16);
+  border-radius: 16px;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.rp-composer:focus-within {
+  border-color: #1a73e8;
+  box-shadow: 0 0 0 3px rgba(26, 115, 232, 0.14), 0 4px 16px rgba(26, 115, 232, 0.08);
+}
+
+:root[data-theme="dark"] .rp-composer,
+:root.dark .rp-composer {
+  background: #262624;
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+:root[data-theme="dark"] .rp-composer:focus-within,
+:root.dark .rp-composer:focus-within {
+  border-color: #4d90fe;
+  box-shadow: 0 0 0 3px rgba(77, 144, 254, 0.2), 0 4px 18px rgba(26, 115, 232, 0.16);
 }
 
 .rp-composer-title-input {
@@ -1117,11 +1247,21 @@ select:focus-visible {
   border: none;
   background: transparent;
   resize: vertical;
-  min-height: 70px;
-  font-size: 13.5px;
-  line-height: 1.55;
+  min-height: 74px;
+  font-size: 14px;
+  line-height: 1.58;
   color: var(--rp-text-primary);
-  padding: 2px 0;
+  padding: 3px 0 4px;
+}
+
+.rp-composer-textarea::placeholder {
+  color: #77736b;
+  opacity: 1;
+}
+
+:root[data-theme="dark"] .rp-composer-textarea::placeholder,
+:root.dark .rp-composer-textarea::placeholder {
+  color: #938f87;
 }
 
 .rp-composer-textarea:focus {
@@ -1130,13 +1270,20 @@ select:focus-visible {
 
 .rp-composer-foot {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 12px;
   padding-top: 10px;
   margin-top: 6px;
   border-top: 1px solid var(--rp-border);
+}
+
+.rp-composer-foot-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 
 .rp-composer-options {
@@ -1144,6 +1291,93 @@ select:focus-visible {
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.rp-orchestrator-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--rp-radius-sm);
+  background: var(--rp-bg-info);
+  border: 1px solid color-mix(in srgb, var(--rp-text-info) 22%, transparent);
+  color: var(--rp-text-info);
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-width: 100%;
+}
+
+.rp-orchestrator-note .rp-icon {
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.rp-kbd-hint {
+  font-size: 11.3px;
+  color: var(--rp-text-tertiary);
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+}
+
+.rp-send-circle-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #e2e8f0;
+  color: #94a3b8;
+  cursor: not-allowed;
+  border: none;
+  box-shadow: none;
+  transition: transform 0.15s ease, box-shadow 0.16s ease, background 0.16s ease, color 0.16s ease, filter 0.15s ease;
+}
+
+:root[data-theme="dark"] .rp-send-circle-btn,
+:root.dark .rp-send-circle-btn {
+  background: rgba(148, 163, 184, 0.16);
+  color: rgba(148, 163, 184, 0.52);
+}
+
+.rp-send-circle-btn .rp-icon {
+  stroke-width: 2.15;
+}
+
+.rp-send-circle-btn.is-active:not(:disabled) {
+  background: linear-gradient(135deg, #2b7de9 0%, #1a66d1 100%);
+  color: #ffffff;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.34), 0 1px 2px rgba(26, 115, 232, 0.22);
+}
+
+.rp-send-circle-btn.is-active:not(:disabled):hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 13px rgba(26, 115, 232, 0.42), 0 2px 4px rgba(26, 115, 232, 0.24);
+  filter: brightness(1.04);
+}
+
+.rp-send-circle-btn.is-active:not(:disabled):active {
+  transform: translateY(0) scale(0.95);
+}
+
+.rp-send-circle-btn.is-submitting {
+  background: linear-gradient(135deg, #2b7de9 0%, #1a66d1 100%);
+  color: #ffffff;
+  cursor: wait;
+  opacity: 0.9;
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.28);
+}
+
+.rp-send-spinner {
+  width: 15px;
+  height: 15px;
+  border: 2px solid rgba(255, 255, 255, 0.36);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: rpSpin 0.7s linear infinite;
+  display: inline-block;
 }
 
 .rp-checkbox-label {
@@ -2045,6 +2279,849 @@ select:focus-visible {
   font-size: 13px;
 }
 
+/* ==================== v1.1 P0 Enhancements ==================== */
+
+/* P0-3: Cowork-style Pinned Sidebar with Expand & Drag-and-Drop */
+.rp-tree-heading-meta {
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--rp-text-tertiary);
+}
+
+.rp-tree-heading-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
+.rp-tree-section-unpinned {
+  padding-top: 6px;
+  border-top: 1px solid var(--rp-border);
+}
+
+.rp-tree-project {
+  position: relative;
+  border-radius: var(--rp-radius-sm);
+  transition: opacity 0.14s ease;
+}
+
+.rp-tree-project.is-dragging {
+  opacity: 0.42;
+}
+
+.rp-tree-project.drag-over-before::before,
+.rp-tree-project.drag-over-after::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--rp-ring);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.rp-tree-project.drag-over-before::before {
+  top: -2px;
+}
+
+.rp-tree-project.drag-over-after::after {
+  bottom: -2px;
+}
+
+.rp-tree-project-header {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  padding: 2px 4px 2px 2px;
+  border-radius: var(--rp-radius-sm);
+  transition: background 0.14s ease;
+}
+
+.rp-tree-project-header:hover {
+  background: var(--rp-hover);
+}
+
+.rp-tree-project-header.active {
+  background: var(--rp-active);
+}
+
+.rp-tree-project-header.active .rp-tree-project-name {
+  font-weight: 600;
+}
+
+.rp-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 22px;
+  color: var(--rp-text-tertiary);
+  opacity: 0.28;
+  cursor: grab;
+  flex-shrink: 0;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+.rp-tree-project-header:hover .rp-drag-handle {
+  opacity: 0.85;
+}
+
+.rp-drag-handle:active {
+  cursor: grabbing;
+}
+
+.rp-tree-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  border-radius: 4px;
+  color: var(--rp-text-tertiary);
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.rp-tree-expand-btn:hover {
+  background: var(--rp-active);
+  color: var(--rp-text-primary);
+}
+
+.rp-tree-project-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 4px;
+  color: var(--rp-text-primary);
+  font-size: 12.8px;
+  text-align: left;
+}
+
+.rp-tree-conv.active {
+  background: var(--rp-bg-info);
+  color: var(--rp-text-info);
+  font-weight: 550;
+}
+
+.rp-tree-conv-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  color: var(--rp-text-tertiary);
+}
+
+.rp-tree-more-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px;
+  margin-top: 2px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  color: var(--rp-text-info);
+  text-align: left;
+  transition: background 0.14s ease;
+}
+
+.rp-tree-more-btn:hover:not(:disabled) {
+  background: var(--rp-hover);
+}
+
+.rp-tree-more-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* P0-4: Composer Context Strip */
+.rp-context-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--rp-radius-sm);
+  background: color-mix(in srgb, var(--rp-bg-subtle) 65%, var(--rp-bg-surface));
+  border: 1px solid var(--rp-border);
+  font-size: 11.8px;
+  color: var(--rp-text-secondary);
+  transition: opacity 0.16s ease;
+}
+
+.rp-context-strip.is-muted {
+  opacity: 0.58;
+}
+
+.rp-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.rp-context-chip.is-ready {
+  color: var(--rp-text-primary);
+  font-weight: 500;
+}
+
+.rp-context-sep {
+  color: var(--rp-text-tertiary);
+  user-select: none;
+}
+
+.rp-context-muted-tag {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: var(--rp-radius-pill);
+  font-size: 10.5px;
+  background: var(--rp-bg-subtle);
+  color: var(--rp-text-tertiary);
+  border: 1px solid var(--rp-border);
+}
+
+/* P0-1: Outputs Segmented Tabs, Source Badges, Version Badge & Star Toggle */
+.rp-outputs-head {
+  flex-wrap: wrap;
+}
+
+.rp-outputs-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rp-segmented-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--rp-bg-subtle);
+  border: 1px solid var(--rp-border);
+}
+
+.rp-seg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 11.8px;
+  font-weight: 500;
+  color: var(--rp-text-secondary);
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.rp-seg-tab:hover {
+  color: var(--rp-text-primary);
+}
+
+.rp-seg-tab.active {
+  background: var(--rp-bg-surface);
+  color: var(--rp-text-primary);
+  font-weight: 600;
+  box-shadow: var(--rp-shadow-sm);
+}
+
+.rp-seg-count {
+  font-size: 10.8px;
+  font-family: var(--rp-font-mono);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.78;
+}
+
+.rp-outputs-filter-hint {
+  font-size: 11.3px;
+  color: var(--rp-text-tertiary);
+  white-space: nowrap;
+}
+
+.rp-doc-badges-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rp-output-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5.5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 550;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid var(--rp-border);
+}
+
+.rp-output-source-badge.source-manual {
+  background: var(--rp-bg-warning);
+  color: var(--rp-text-warning);
+  border-color: color-mix(in srgb, var(--rp-text-warning) 28%, transparent);
+}
+
+.rp-output-source-badge.source-conv {
+  background: var(--rp-bg-info);
+  color: var(--rp-text-info);
+  border-color: color-mix(in srgb, var(--rp-text-info) 24%, transparent);
+}
+
+.rp-output-source-badge.source-auto {
+  background: var(--rp-bg-subtle);
+  color: var(--rp-text-tertiary);
+  border-color: var(--rp-border);
+}
+
+.rp-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--rp-font-mono);
+  background: var(--rp-bg-success);
+  color: var(--rp-text-success);
+  border: 1px solid color-mix(in srgb, var(--rp-text-success) 24%, transparent);
+}
+
+.rp-doc-provenance {
+  font-size: 11px;
+  color: var(--rp-text-secondary);
+  margin-bottom: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-star-btn {
+  color: var(--rp-text-tertiary);
+}
+
+.rp-star-btn:hover {
+  color: #d97706;
+  background: var(--rp-bg-warning);
+}
+
+.rp-star-btn.is-marked {
+  color: #d97706;
+  background: var(--rp-bg-warning);
+}
+
+:root[data-theme="dark"] .rp-star-btn.is-marked,
+:root.dark .rp-star-btn.is-marked {
+  color: #fbbf24;
+}
+
+.rp-btn-star-active {
+  background: var(--rp-bg-warning);
+  color: var(--rp-text-warning);
+  border: 1px solid color-mix(in srgb, var(--rp-text-warning) 32%, transparent);
+}
+
+.rp-btn-star-active:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+/* Preview Drawer Provenance Bar */
+.rp-drawer-provenance {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.rp-drawer-prov-text {
+  font-size: 11.3px;
+  color: var(--rp-text-secondary);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rp-drawer-prov-link {
+  font-size: 11.3px;
+  color: var(--rp-text-info);
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--rp-bg-info);
+  transition: filter 0.14s ease;
+}
+
+.rp-drawer-prov-link:hover {
+  filter: brightness(0.95);
+}
+
+.rp-drawer-prov-warn {
+  font-size: 11px;
+  color: var(--rp-text-danger);
+  background: var(--rp-bg-danger);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+/* P0-2 & P0-4: Recents Focused Row, Optimistic Row & Overflow Chip */
+.rp-conv-item.is-focused {
+  background: var(--rp-bg-info);
+  margin: 0 -10px;
+  padding: 12px 10px;
+  border-radius: 8px;
+}
+
+.rp-conv-optimistic {
+  background: color-mix(in srgb, var(--rp-bg-info) 65%, var(--rp-bg-surface));
+  margin: 0 -10px 6px;
+  padding: 11px 10px;
+  border-radius: 8px;
+  border: 1px dashed color-mix(in srgb, var(--rp-text-info) 35%, transparent);
+}
+
+.rp-spinner-xs {
+  width: 13px;
+  height: 13px;
+  border-width: 1.8px;
+}
+
+.rp-file-chip-more {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px;
+  border-radius: var(--rp-radius-pill);
+  font-size: 11px;
+  font-family: var(--rp-font-mono);
+  font-weight: 600;
+  color: var(--rp-text-secondary);
+  background: var(--rp-bg-subtle);
+  border: 1px dashed var(--rp-border-strong);
+}
+
+/* ==================== v1.1.1 Progress Card & Overview Mini Progress ==================== */
+
+/* Overview Card Mini Progress */
+.rp-card-progress {
+  margin: -2px 0 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rp-card-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rp-mini-progress-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--rp-bg-subtle);
+  overflow: hidden;
+}
+
+.rp-mini-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #2563eb;
+  transition: width 0.26s ease;
+}
+
+:root[data-theme="dark"] .rp-mini-progress-fill,
+:root.dark .rp-mini-progress-fill {
+  background: #3b82f6;
+}
+
+.rp-mini-progress-count {
+  font-size: 11px;
+  font-family: var(--rp-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--rp-text-secondary);
+  flex-shrink: 0;
+}
+
+.rp-mini-progress-current {
+  font-size: 11.3px;
+  color: var(--rp-text-tertiary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Cowork-style Right Rail Progress Card */
+.rp-progress-card {
+  border-color: var(--rp-border);
+}
+
+.rp-progress-head {
+  padding: 12px 14px 10px;
+}
+
+.rp-progress-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 4px 2px 0;
+  border-radius: var(--rp-radius-sm);
+  color: var(--rp-text-primary);
+  text-align: left;
+  transition: color 0.14s ease;
+}
+
+.rp-progress-toggle:hover {
+  color: var(--rp-text-primary);
+}
+
+.rp-progress-title {
+  font-size: 13.8px;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+}
+
+.rp-progress-chevron {
+  color: var(--rp-text-tertiary);
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+
+.rp-progress-toggle:hover .rp-progress-chevron {
+  color: var(--rp-text-primary);
+}
+
+.rp-progress-pill {
+  background: color-mix(in srgb, #2563eb 10%, var(--rp-bg-subtle));
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .rp-progress-pill,
+:root.dark .rp-progress-pill {
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+}
+
+.rp-progress-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--rp-radius-pill);
+  font-size: 10px;
+  font-weight: 550;
+  color: var(--rp-text-info);
+  background: var(--rp-bg-info);
+  border: 1px solid color-mix(in srgb, var(--rp-text-info) 22%, transparent);
+  white-space: nowrap;
+}
+
+.rp-progress-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.rp-progress-head-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.rp-progress-bar-track {
+  width: 100%;
+  height: 3px;
+  background: color-mix(in srgb, var(--rp-bg-subtle) 85%, transparent);
+  overflow: hidden;
+}
+
+.rp-progress-bar-fill {
+  height: 100%;
+  background: #2563eb;
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-theme="dark"] .rp-progress-bar-fill,
+:root.dark .rp-progress-bar-fill {
+  background: #3b82f6;
+}
+
+.rp-progress-body {
+  padding: 10px 14px 13px;
+}
+
+.rp-progress-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rp-progress-step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 8px;
+  margin: 0 -8px;
+  border-radius: 8px;
+  transition: background 0.14s ease;
+}
+
+.rp-progress-step:hover {
+  background: var(--rp-hover);
+}
+
+.rp-progress-node {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 0.5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-family: var(--rp-font-sans);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.rp-progress-node:hover:not(:disabled) {
+  transform: scale(1.06);
+}
+
+.rp-progress-node:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+/* State 1: done — 22px solid blue circle #2563eb + white check */
+.rp-progress-step.is-done .rp-progress-node {
+  background: #2563eb;
+  border: 1.5px solid #2563eb;
+  color: #ffffff;
+}
+
+.rp-progress-step.is-done .rp-progress-node .rp-icon {
+  stroke-width: 2.4;
+}
+
+:root[data-theme="dark"] .rp-progress-step.is-done .rp-progress-node,
+:root.dark .rp-progress-step.is-done .rp-progress-node {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+/* State 2: in_progress — 22px white bg + 1.5px blue border + blue step number */
+.rp-progress-step.is-in-progress .rp-progress-node {
+  background: #ffffff;
+  border: 1.5px solid #2563eb;
+  color: #2563eb;
+  font-weight: 650;
+  box-shadow: 0 0 0 2.5px rgba(37, 99, 235, 0.12);
+}
+
+:root[data-theme="dark"] .rp-progress-step.is-in-progress .rp-progress-node,
+:root.dark .rp-progress-step.is-in-progress .rp-progress-node {
+  background: #1f2430;
+  border-color: #60a5fa;
+  color: #60a5fa;
+  box-shadow: 0 0 0 2.5px rgba(96, 165, 250, 0.16);
+}
+
+/* State 3: pending — 22px light gray circle #ececec + gray step number */
+.rp-progress-step.is-pending .rp-progress-node {
+  background: #ececec;
+  border: 1.5px solid transparent;
+  color: #77736b;
+  font-weight: 560;
+}
+
+:root[data-theme="dark"] .rp-progress-step.is-pending .rp-progress-node,
+:root.dark .rp-progress-step.is-pending .rp-progress-node {
+  background: rgba(255, 255, 255, 0.1);
+  color: #9e9a92;
+}
+
+.rp-progress-step-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.8px;
+  line-height: 1.48;
+  padding-top: 1.5px;
+  word-break: break-word;
+}
+
+.rp-progress-step.is-done .rp-progress-step-title {
+  color: var(--rp-text-tertiary);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--rp-text-tertiary) 75%, transparent);
+}
+
+.rp-progress-step.is-in-progress .rp-progress-step-title {
+  color: var(--rp-text-primary);
+  font-weight: 620;
+}
+
+.rp-progress-step.is-pending .rp-progress-step-title {
+  color: var(--rp-text-secondary);
+}
+
+.rp-progress-step-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--rp-bg-surface) 94%, transparent);
+  border: 1px solid var(--rp-border);
+  box-shadow: var(--rp-shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.rp-progress-step:hover .rp-progress-step-actions,
+.rp-progress-step:focus-within .rp-progress-step-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.rp-progress-row-btn {
+  width: 21px;
+  height: 21px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--rp-text-tertiary);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.rp-progress-row-btn:hover:not(:disabled) {
+  background: var(--rp-hover);
+  color: var(--rp-text-primary);
+}
+
+.rp-progress-row-btn.is-danger:hover:not(:disabled) {
+  background: var(--rp-bg-danger);
+  color: var(--rp-text-danger);
+}
+
+.rp-progress-row-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+.rp-progress-add-form {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--rp-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rp-progress-add-input {
+  height: 30px;
+  padding: 4px 9px;
+  font-size: 12.3px;
+}
+
+.rp-progress-add-btns {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.rp-progress-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rp-progress-empty-text {
+  font-size: 12.2px;
+  color: var(--rp-text-tertiary);
+  line-height: 1.5;
+}
+
+.rp-progress-templates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rp-progress-tpl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: var(--rp-radius-pill);
+  font-size: 11.6px;
+  font-weight: 550;
+  color: #1d4ed8;
+  background: color-mix(in srgb, #2563eb 9%, var(--rp-bg-surface));
+  border: 1px solid color-mix(in srgb, #2563eb 24%, transparent);
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.rp-progress-tpl-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, #2563eb 15%, var(--rp-bg-surface));
+  border-color: color-mix(in srgb, #2563eb 42%, transparent);
+  transform: translateY(-0.5px);
+}
+
+.rp-progress-tpl-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+:root[data-theme="dark"] .rp-progress-tpl-btn,
+:root.dark .rp-progress-tpl-btn {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+:root[data-theme="dark"] .rp-progress-tpl-btn:hover:not(:disabled),
+:root.dark .rp-progress-tpl-btn:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.45);
+}
+
 /* ==================== Responsive Rules ==================== */
 
 @media (max-width: 1020px) {
@@ -2083,6 +3160,25 @@ select:focus-visible {
   }
   .rp-project-grid {
     grid-template-columns: 1fr;
+  }
+  .rp-card.drag-over-before::before,
+  .rp-card.drag-over-after::after,
+  .rp-project-card.drag-over-before::before,
+  .rp-project-card.drag-over-after::after {
+    left: 12px;
+    right: 12px;
+    width: auto;
+    height: 4px;
+  }
+  .rp-card.drag-over-before::before,
+  .rp-project-card.drag-over-before::before {
+    top: -9px;
+    bottom: auto;
+  }
+  .rp-card.drag-over-after::after,
+  .rp-project-card.drag-over-after::after {
+    bottom: -9px;
+    top: auto;
   }
   .rp-page-title {
     font-size: 24px;

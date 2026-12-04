@@ -2,6 +2,7 @@ import {
   escapeHtml,
   formatBytes,
   formatRelativeTime,
+  getOutputSourceMeta,
   getProjectSourceBadge,
   OUTPUT_FILTERS,
   STAGES,
@@ -59,10 +60,86 @@ function renderComposerModelOptions(state) {
   return parts.join('');
 }
 
-function renderComposerCard(state) {
+function resolveContextSummary(detail, project) {
+  const cs = detail?.contextSummary;
+  const folderCount = Number.isFinite(Number(cs?.folderCount))
+    ? Number(cs.folderCount)
+    : (project?.folders?.length || 0);
+  const rawInstructions = (detail?.instructions?.content || '').trim();
+  const hasInstructions = typeof cs?.hasInstructions === 'boolean'
+    ? cs.hasInstructions
+    : rawInstructions.length > 0;
+  const instructionsChars = Number.isFinite(Number(cs?.instructionsChars))
+    ? Number(cs.instructionsChars)
+    : rawInstructions.length;
+  const memoryCount = Number.isFinite(Number(cs?.memoryCount))
+    ? Number(cs.memoryCount)
+    : (Array.isArray(detail?.memory?.entries) ? detail.memory.entries.length : 0);
+  const automationCount = Number.isFinite(Number(cs?.automationCount))
+    ? Number(cs.automationCount)
+    : (Array.isArray(detail?.automations) ? detail.automations.length : 0);
+  const progressStats = detail?.progress?.stats || null;
+  const progressTotal = Number.isFinite(Number(progressStats?.total))
+    ? Number(progressStats.total)
+    : (Number.isFinite(Number(cs?.progressTotal))
+        ? Number(cs.progressTotal)
+        : Number(project?.progressSummary?.total || 0));
+  const progressDone = Number.isFinite(Number(progressStats?.done))
+    ? Number(progressStats.done)
+    : (Number.isFinite(Number(cs?.progressDone))
+        ? Number(cs.progressDone)
+        : Number(project?.progressSummary?.done || 0));
+  const currentStepTitle = String(
+    progressStats?.currentStepTitle
+      ?? cs?.currentStepTitle
+      ?? project?.progressSummary?.currentStepTitle
+      ?? ''
+  );
+  return {
+    folderCount,
+    hasInstructions,
+    instructionsChars,
+    memoryCount,
+    automationCount,
+    progressTotal,
+    progressDone,
+    currentStepTitle,
+  };
+}
+
+function renderComposerCard(state, detail, project) {
   const c = state.composer || {};
   const submitting = Boolean(state.composerSubmitting);
+  const hasPrompt = Boolean((c.prompt || '').trim());
+  const canSend = hasPrompt && !submitting;
   const fallback = state.composerBridgeFallback;
+  const injectEnabled = c.injectProjectContext !== false;
+  const selectedModelId = String(c.model ?? '');
+  const isOrchestratorModel = selectedModelId.startsWith('gemini-pro-orchestrator');
+  const cs = resolveContextSummary(detail, project);
+
+  const contextStripHtml = `
+    <div class="rp-context-strip ${injectEnabled ? '' : 'is-muted'}" aria-label="项目上下文摘要">
+      <span class="rp-context-chip" title="已绑定 ${cs.folderCount} 个本地目录">📁 ${cs.folderCount} 个目录</span>
+      <span class="rp-context-sep" aria-hidden="true">·</span>
+      <span
+        class="rp-context-chip ${cs.hasInstructions ? 'is-ready' : ''}"
+        title="${cs.hasInstructions ? `AGENTS.md 已配置（${cs.instructionsChars} 字符）` : '尚未配置 AGENTS.md 项目指令'}"
+      >📝 指令：${cs.hasInstructions ? '已配置' : '未配置'}</span>
+      <span class="rp-context-sep" aria-hidden="true">·</span>
+      <span class="rp-context-chip ${cs.memoryCount > 0 ? 'is-ready' : ''}" title="已记录 ${cs.memoryCount} 条项目科研记忆">🧠 记忆：${cs.memoryCount} 条</span>
+      <span class="rp-context-sep" aria-hidden="true">·</span>
+      <span class="rp-context-chip" title="已关联 ${cs.automationCount} 个定时任务">⏱ 定时：${cs.automationCount} 个</span>
+      ${cs.progressTotal > 0 ? `
+        <span class="rp-context-sep" aria-hidden="true">·</span>
+        <span
+          class="rp-context-chip is-ready"
+          title="${cs.currentStepTitle ? `当前推进：${escapeHtml(cs.currentStepTitle)}（已完成 ${cs.progressDone}/${cs.progressTotal}）` : `已完成 ${cs.progressDone}/${cs.progressTotal} 步`}"
+        >🎯 进度 ${cs.progressDone}/${cs.progressTotal}</span>
+      ` : ''}
+      ${!injectEnabled ? '<span class="rp-context-muted-tag">未注入</span>' : ''}
+    </div>
+  `;
 
   const fallbackHtml = fallback
     ? `<div class="rp-bridge-callout">
@@ -89,33 +166,52 @@ function renderComposerCard(state) {
 
   return `
     <section class="rp-panel rp-composer" aria-label="新建项目对话">
+      ${contextStripHtml}
       <textarea
         class="rp-composer-textarea"
         data-input="composer-prompt"
-        placeholder="在此直接输入科研任务，Antigravity 将自动拟定对话标题…"
+        placeholder="在此直接输入科研任务，Antigravity 将自动拟定对话标题…（Enter 发送，Shift+Enter 换行）"
       >${escapeHtml(c.prompt || '')}</textarea>
       <div class="rp-composer-foot">
-        <div class="rp-composer-options">
-          <select class="rp-select" style="height:28px;font-size:12px;max-width:260px;" data-change="composer-model" aria-label="选择模型">
-            ${renderComposerModelOptions(state)}
-          </select>
-          <label class="rp-checkbox-label">
-            <input
-              type="checkbox"
-              data-change="composer-sidecar-hint"
-              ${c.withSidecarPreviewHint !== false ? 'checked' : ''}
-            />
-            <span>联动 Sidecar Studio 预览</span>
-          </label>
+        <div class="rp-composer-foot-left">
+          <div class="rp-composer-options">
+            <select class="rp-select" style="height:28px;font-size:12px;max-width:240px;" data-change="composer-model" aria-label="选择模型">
+              ${renderComposerModelOptions(state)}
+            </select>
+            <label class="rp-checkbox-label" title="新建对话时自动前置项目目录、AGENTS.md 指令与记忆摘要">
+              <input
+                type="checkbox"
+                data-change="composer-inject-context"
+                ${injectEnabled ? 'checked' : ''}
+              />
+              <span>自动携带项目指令与记忆摘要</span>
+            </label>
+            <label class="rp-checkbox-label">
+              <input
+                type="checkbox"
+                data-change="composer-sidecar-hint"
+                ${c.withSidecarPreviewHint !== false ? 'checked' : ''}
+              />
+              <span>联动 Sidecar Studio 预览</span>
+            </label>
+          </div>
+          ${isOrchestratorModel ? `
+            <div class="rp-orchestrator-note" role="note">
+              ${svgIcon('info', 13)}
+              <span>Orchestrator 思考等级由 Antigravity「Settings → Models → Orchestrator Settings」统一配置（接口暂不支持单次覆盖等级）</span>
+            </div>
+          ` : ''}
+          <span class="rp-kbd-hint">Enter 发送 · Shift+Enter 换行</span>
         </div>
         <button
           type="button"
-          class="rp-btn rp-btn-sm rp-btn-primary"
+          class="rp-send-circle-btn ${canSend ? 'is-active' : ''} ${submitting ? 'is-submitting' : ''}"
           data-action="submit-composer"
-          ${submitting ? 'disabled' : ''}
+          aria-label="${submitting ? '正在创建项目对话…' : '新建项目对话（Enter 发送）'}"
+          title="${submitting ? '正在创建项目对话…' : '新建项目对话（Enter 发送）'}"
+          ${!canSend ? 'disabled' : ''}
         >
-          ${svgIcon('send', 13)}
-          <span>${submitting ? '正在创建…' : '新建项目对话'}</span>
+          ${submitting ? '<span class="rp-send-spinner" aria-hidden="true"></span>' : svgIcon('arrow-right', 18)}
         </button>
       </div>
       ${fallbackHtml}
@@ -124,27 +220,77 @@ function renderComposerCard(state) {
 }
 
 function renderOutputsPanel(state, detail) {
-  const allOutputs = detail.outputs || [];
+  const deliverables = Array.isArray(detail.outputs) ? detail.outputs : [];
+  const allFiles = Array.isArray(detail.allFiles) ? detail.allFiles : deliverables;
+  const meta = detail.outputsMeta || {};
+  const deliverableCount = Number.isFinite(Number(meta.deliverableCount))
+    ? Number(meta.deliverableCount)
+    : deliverables.length;
+  const totalFound = Number.isFinite(Number(meta.totalFound))
+    ? Number(meta.totalFound)
+    : allFiles.length;
+  const filteredCount = Number.isFinite(Number(meta.filteredCount))
+    ? Number(meta.filteredCount)
+    : Math.max(0, totalFound - deliverableCount);
+
+  const activeTab = state.outputTab === 'all' ? 'all' : 'deliverables';
+  const activeList = activeTab === 'all' ? allFiles : deliverables;
+  const deliverablePaths = new Set(deliverables.map((f) => f.path).filter(Boolean));
   const filter = state.outputFilter || 'all';
   const viewMode = state.outputViewMode || 'strip';
 
   const counts = {};
-  for (const f of allOutputs) {
+  for (const f of activeList) {
     counts[f.group] = (counts[f.group] || 0) + 1;
   }
 
   const filtered = filter === 'all'
-    ? allOutputs
-    : allOutputs.filter((f) => f.group === filter);
+    ? activeList
+    : activeList.filter((f) => f.group === filter);
+
+  let emptyStateHtml = '';
+  if (filtered.length === 0) {
+    if (activeList.length === 0 && activeTab === 'deliverables' && totalFound > 0) {
+      emptyStateHtml = `<div class="rp-empty-state" style="padding:26px 14px;">
+        <div style="font-size:13px;color:var(--rp-text-primary);font-weight:500;">暂未识别到核心成品</div>
+        <div style="font-size:12px;color:var(--rp-text-secondary);margin:4px 0 12px;">
+          已自动过滤 ${filteredCount} 个中间过程或参考文件（目录内共有 ${totalFound} 个可预览文件），可切换到「全部文件」手动点亮星标。
+        </div>
+        <button
+          type="button"
+          class="rp-btn rp-btn-sm rp-btn-secondary"
+          data-action="set-output-tab"
+          data-tab="all"
+        >
+          ${svgIcon('star', 13)}
+          <span>查看全部文件 (${totalFound}) 并手动标星</span>
+        </button>
+      </div>`;
+    } else if (activeList.length === 0) {
+      emptyStateHtml = `<div class="rp-empty-state" style="padding:26px 12px;">
+        <div style="font-size:13px;">暂未扫描到产出文档（支持 Word、Excel/CSV、PPT、PDF、Markdown 与图片）</div>
+      </div>`;
+    } else {
+      emptyStateHtml = `<div class="rp-empty-state" style="padding:26px 12px;">
+        <div style="font-size:13px;">当前筛选类型下暂无${activeTab === 'deliverables' ? '核心产出' : '文件'}</div>
+      </div>`;
+    }
+  }
 
   const cards = filtered.length === 0
-    ? `<div class="rp-empty-state" style="padding:26px 12px;">
-        <div style="font-size:13px;">${allOutputs.length === 0 ? '暂未扫描到产出文档（支持 Word、Excel/CSV、PPT、PDF、Markdown 与图片）' : '当前筛选类型下暂无产出文档'}</div>
-      </div>`
+    ? emptyStateHtml
     : `<div class="${viewMode === 'grid' ? 'rp-outputs-grid' : 'rp-outputs-strip'}">
-        ${filtered.map((f) => `
+        ${filtered.map((f) => {
+          const isDeliverable = deliverablePaths.has(f.path) || Boolean(f.isManual);
+          const sourceMeta = getOutputSourceMeta(f);
+          const versionCount = Number(f.versionCount || 1);
+          const isMarking = state.markingOutputPath === f.path;
+          const displayName = f.title || f.name;
+          const provTitle = f.provenance?.conversationTitle || '';
+
+          return `
           <div
-            class="rp-doc-card"
+            class="rp-doc-card ${isDeliverable ? 'is-core-deliverable' : ''}"
             data-action="open-preview"
             data-file-path="${escapeHtml(f.path)}"
             role="button"
@@ -153,10 +299,15 @@ function renderOutputsPanel(state, detail) {
           >
             <div>
               <div class="rp-doc-card-top">
-                <span class="rp-ft-badge ${escapeHtml(f.badgeClass)}">${escapeHtml(f.badge)}</span>
+                <div class="rp-doc-badges-row">
+                  <span class="rp-ft-badge ${escapeHtml(f.badgeClass)}">${escapeHtml(f.badge)}</span>
+                  <span class="rp-output-source-badge ${escapeHtml(sourceMeta.className)}">${escapeHtml(sourceMeta.label)}</span>
+                  ${versionCount > 1 ? `<span class="rp-version-badge" title="共 ${versionCount} 个版本">v${versionCount}</span>` : ''}
+                </div>
                 <span style="color:var(--rp-text-tertiary);">${svgIcon(f.icon, 15)}</span>
               </div>
-              <div class="rp-doc-name">${escapeHtml(f.name)}</div>
+              <div class="rp-doc-name">${escapeHtml(displayName)}</div>
+              ${provTitle ? `<div class="rp-doc-provenance" title="来源对话：${escapeHtml(provTitle)}">来自：${escapeHtml(provTitle)}</div>` : ''}
               <div class="rp-doc-meta">
                 <span>${escapeHtml(formatRelativeTime(f.modifiedAt))}</span>
                 ${f.sourceDirName ? `<span>· ${escapeHtml(f.sourceDirName)}</span>` : ''}
@@ -164,6 +315,20 @@ function renderOutputsPanel(state, detail) {
               </div>
             </div>
             <div class="rp-doc-actions">
+              <button
+                type="button"
+                class="rp-icon-btn rp-star-btn ${isDeliverable ? 'is-marked' : ''}"
+                style="width:24px;height:24px;margin-right:auto;"
+                data-action="toggle-mark-output"
+                data-file-path="${escapeHtml(f.path)}"
+                data-marked="${isDeliverable ? 'true' : 'false'}"
+                data-stop-prop="true"
+                title="${isDeliverable ? '取消标为核心产出' : '标为核心产出'}"
+                aria-label="${isDeliverable ? '取消标为核心产出' : '标为核心产出'}"
+                ${isMarking ? 'disabled' : ''}
+              >
+                ${svgIcon(isDeliverable ? 'star-filled' : 'star', 13)}
+              </button>
               <button
                 type="button"
                 class="rp-icon-btn"
@@ -198,18 +363,43 @@ function renderOutputsPanel(state, detail) {
                 ${svgIcon('external', 13)}
               </button>
             </div>
-          </div>
-        `).join('')}
+          </div>`;
+        }).join('')}
       </div>`;
 
   return `
     <section class="rp-panel" aria-label="产出文档墙">
-      <div class="rp-panel-head">
-        <h2 class="rp-panel-title">
-          ${svgIcon('file-doc', 15)}
-          <span>Outputs 产出文档</span>
-          <span class="rp-count-pill">${allOutputs.length}</span>
-        </h2>
+      <div class="rp-panel-head rp-outputs-head">
+        <div class="rp-outputs-head-left">
+          <h2 class="rp-panel-title">
+            ${svgIcon('file-doc', 15)}
+            <span>Outputs</span>
+          </h2>
+          <div class="rp-segmented-tabs" role="tablist" aria-label="产出视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${activeTab === 'deliverables' ? 'true' : 'false'}"
+              class="rp-seg-tab ${activeTab === 'deliverables' ? 'active' : ''}"
+              data-action="set-output-tab"
+              data-tab="deliverables"
+            >
+              <span>核心产出</span>
+              <span class="rp-seg-count">${deliverableCount}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${activeTab === 'all' ? 'true' : 'false'}"
+              class="rp-seg-tab ${activeTab === 'all' ? 'active' : ''}"
+              data-action="set-output-tab"
+              data-tab="all"
+            >
+              <span>全部文件</span>
+              <span class="rp-seg-count">${totalFound}</span>
+            </button>
+          </div>
+        </div>
         <div style="display:flex;align-items:center;gap:4px;">
           <button
             type="button"
@@ -238,7 +428,7 @@ function renderOutputsPanel(state, detail) {
         <div class="rp-outputs-controls">
           <div class="rp-filter-pills">
             ${OUTPUT_FILTERS.map((opt) => {
-              const cnt = opt.id === 'all' ? allOutputs.length : (counts[opt.id] || 0);
+              const cnt = opt.id === 'all' ? activeList.length : (counts[opt.id] || 0);
               return `<button
                 type="button"
                 class="rp-pill ${filter === opt.id ? 'active' : ''}"
@@ -251,6 +441,9 @@ function renderOutputsPanel(state, detail) {
               </button>`;
             }).join('')}
           </div>
+          ${activeTab === 'deliverables' && filteredCount > 0 ? `
+            <span class="rp-outputs-filter-hint">已过滤 ${filteredCount} 个非成品文件</span>
+          ` : ''}
         </div>
         ${cards}
       </div>
@@ -258,24 +451,51 @@ function renderOutputsPanel(state, detail) {
   `;
 }
 
-function renderRecentsPanel(state, detail) {
+function renderRecentsPanel(state, detail, project) {
   const allConvs = detail.conversations || [];
   const q = (state.convSearch || '').trim().toLowerCase();
   const filtered = q
     ? allConvs.filter((c) => {
-        const hay = `${c.title} ${c.summary} ${(c.outputs || []).map((f) => f.name).join(' ')}`.toLowerCase();
+        const chipList = Array.isArray(c.deliverables) ? c.deliverables : (c.outputs || []);
+        const hay = `${c.title} ${c.summary} ${chipList.map((f) => f.name).join(' ')} ${(c.outputs || []).map((f) => f.name).join(' ')}`.toLowerCase();
         return hay.includes(q);
       })
     : allConvs;
 
-  const listHtml = filtered.length === 0
+  const opt = state.optimisticConv && state.optimisticConv.projectId === project?.id
+    ? state.optimisticConv
+    : null;
+
+  const optimisticHtml = opt
+    ? `<article class="rp-conv-item rp-conv-optimistic" aria-live="polite">
+        <div class="rp-conv-head">
+          <div class="rp-conv-title" style="display:inline-flex;align-items:center;gap:7px;">
+            <span class="rp-spinner rp-spinner-xs"></span>
+            <span>正在创建新对话…</span>
+          </div>
+          <div class="rp-conv-meta">刚刚</div>
+        </div>
+        ${opt.prompt ? `<p class="rp-conv-summary">${escapeHtml(opt.prompt)}</p>` : ''}
+      </article>`
+    : '';
+
+  const listHtml = (!opt && filtered.length === 0)
     ? `<div class="rp-empty-state" style="padding:26px 12px;">
         <div style="font-size:13px;">${allConvs.length === 0 ? '该项目暂无历史对话记录' : '没有匹配的历史对话'}</div>
       </div>`
     : `<div class="rp-conv-list">
+        ${optimisticHtml}
         ${filtered.map((c) => {
           const isFocused = state.highlightConvId && state.highlightConvId === c.id;
-          const chips = (c.outputs || []).slice(0, 6).map((f) => `
+          const hasDeliverables = Array.isArray(c.deliverables);
+          const chipSource = hasDeliverables ? c.deliverables : (c.outputs || []);
+          const visibleChips = chipSource.slice(0, 5);
+          const totalDeliverables = hasDeliverables
+            ? Math.max(Number(c.deliverableCount ?? chipSource.length), chipSource.length)
+            : chipSource.length;
+          const overflowCount = Math.max(0, totalDeliverables - visibleChips.length);
+
+          const chips = visibleChips.map((f) => `
             <button
               type="button"
               class="rp-file-chip"
@@ -288,7 +508,14 @@ function renderRecentsPanel(state, detail) {
             </button>
           `).join('');
 
-          return `<article class="rp-conv-item" ${isFocused ? 'style="background:var(--rp-bg-info);margin:0 -10px;padding:12px 10px;border-radius:8px;"' : ''}>
+          const moreChip = overflowCount > 0
+            ? `<span class="rp-file-chip-more" title="该对话共有 ${totalDeliverables} 个核心交付物">+${overflowCount}</span>`
+            : '';
+
+          return `<article
+            class="rp-conv-item ${isFocused ? 'is-focused' : ''}"
+            data-conv-id="${escapeHtml(c.id)}"
+          >
             <div class="rp-conv-head">
               <div class="rp-conv-title">${escapeHtml(c.title)}</div>
               <div class="rp-conv-meta">
@@ -297,7 +524,7 @@ function renderRecentsPanel(state, detail) {
               </div>
             </div>
             ${c.summary ? `<p class="rp-conv-summary">${escapeHtml(c.summary)}</p>` : ''}
-            ${chips ? `<div class="rp-conv-chips">${chips}</div>` : ''}
+            ${(chips || moreChip) ? `<div class="rp-conv-chips">${chips}${moreChip}</div>` : ''}
           </article>`;
         }).join('')}
       </div>`;
@@ -326,6 +553,210 @@ function renderRecentsPanel(state, detail) {
       <div class="rp-panel-body">
         ${listHtml}
       </div>
+    </section>
+  `;
+}
+
+const FALLBACK_PROGRESS_TEMPLATES = [
+  { id: 'research_paper', label: '科研论文 7步' },
+  { id: 'grant_proposal', label: '基金申报 7步' },
+  { id: 'data_analysis', label: '数据分析 5步' },
+];
+
+const PROGRESS_TEMPLATE_SHORT_LABELS = {
+  research_paper: '科研论文 7步',
+  grant_proposal: '基金申报 7步',
+  data_analysis: '数据分析 5步',
+};
+
+function formatTemplateButtonLabel(tpl) {
+  if (!tpl) return '';
+  if (PROGRESS_TEMPLATE_SHORT_LABELS[tpl.id]) {
+    return PROGRESS_TEMPLATE_SHORT_LABELS[tpl.id];
+  }
+  const name = String(tpl.name || tpl.label || tpl.id || '').trim();
+  const count = Array.isArray(tpl.steps) ? tpl.steps.length : 0;
+  if (!count || /步/.test(name)) return name;
+  return `${name} ${count}步`;
+}
+
+function renderProgressCard(state, detail) {
+  const progress = detail?.progress || {};
+  const steps = Array.isArray(progress.steps) ? progress.steps : [];
+  const stats = progress.stats || {};
+  const total = Number.isFinite(Number(stats.total)) ? Number(stats.total) : steps.length;
+  const done = Number.isFinite(Number(stats.done))
+    ? Number(stats.done)
+    : steps.filter((s) => s?.status === 'done').length;
+  const percent = Number.isFinite(Number(stats.percent))
+    ? Math.max(0, Math.min(100, Number(stats.percent)))
+    : (total > 0 ? Math.round((done / total) * 100) : 0);
+  const source = progress.source || (steps.length > 0 ? 'manual' : 'empty');
+  const syncedConv = progress.syncedConversation && Array.isArray(progress.syncedConversation.steps) && progress.syncedConversation.steps.length > 0
+    ? progress.syncedConversation
+    : null;
+  const templates = Array.isArray(progress.templates) && progress.templates.length > 0
+    ? progress.templates.map((t) => ({ id: t.id, label: formatTemplateButtonLabel(t) }))
+    : FALLBACK_PROGRESS_TEMPLATES;
+
+  const collapsed = Boolean(state.progressCollapsed);
+  const saving = Boolean(state.savingProgress);
+
+  const addFormHtml = state.addingProgressStep
+    ? `<div class="rp-progress-add-form">
+        <input
+          type="text"
+          class="rp-input rp-progress-add-input"
+          data-input="progress-new-title"
+          value="${escapeHtml(state.progressNewTitle || '')}"
+          placeholder="输入新步骤，按 Enter 添加…"
+          aria-label="新推进步骤标题"
+          ${saving ? 'disabled' : ''}
+        />
+        <div class="rp-progress-add-btns">
+          <button type="button" class="rp-btn rp-btn-xs rp-btn-primary" data-action="submit-add-progress" ${saving ? 'disabled' : ''}>
+            ${saving ? '添加中…' : '添加'}
+          </button>
+          <button type="button" class="rp-btn rp-btn-xs rp-btn-ghost" data-action="cancel-add-progress" ${saving ? 'disabled' : ''}>
+            取消
+          </button>
+        </div>
+      </div>`
+    : '';
+
+  let bodyContent = '';
+  if (steps.length === 0) {
+    bodyContent = `
+      <div class="rp-progress-empty">
+        <div class="rp-progress-empty-text">暂无推进步骤，可一键套用科研模板或点击右上角 <code>+</code> 自定义：</div>
+        <div class="rp-progress-templates">
+          ${templates.map((tpl) => `
+            <button
+              type="button"
+              class="rp-progress-tpl-btn"
+              data-action="apply-progress-template"
+              data-template-id="${escapeHtml(tpl.id)}"
+              ${saving ? 'disabled' : ''}
+            >
+              ${escapeHtml(tpl.label)}
+            </button>
+          `).join('')}
+        </div>
+      </div>
+      ${addFormHtml}
+    `;
+  } else {
+    bodyContent = `
+      <ol class="rp-progress-list">
+        ${steps.map((step, idx) => {
+          const st = step?.status === 'done'
+            ? 'done'
+            : (step?.status === 'in_progress' ? 'in_progress' : 'pending');
+          const statusClass = st === 'done' ? 'is-done' : (st === 'in_progress' ? 'is-in-progress' : 'is-pending');
+          const statusLabel = st === 'done' ? '已完成' : (st === 'in_progress' ? '进行中' : '待开始');
+          const stepId = String(step?.id || '');
+          const isFirst = idx === 0;
+          const isLast = idx === steps.length - 1;
+          return `<li class="rp-progress-step ${statusClass}">
+            <button
+              type="button"
+              class="rp-progress-node"
+              data-action="toggle-progress-step"
+              data-step-id="${escapeHtml(stepId)}"
+              title="当前：${statusLabel}（点击切换状态）"
+              aria-label="步骤 ${idx + 1}：${escapeHtml(step?.title || '')}，当前${statusLabel}，点击切换状态"
+              ${saving ? 'disabled' : ''}
+            >
+              ${st === 'done' ? svgIcon('check', 12) : `<span>${idx + 1}</span>`}
+            </button>
+            <span class="rp-progress-step-title" title="${escapeHtml(step?.title || '')}">${escapeHtml(step?.title || '')}</span>
+            <div class="rp-progress-step-actions">
+              <button
+                type="button"
+                class="rp-progress-row-btn"
+                data-action="move-progress-step"
+                data-step-id="${escapeHtml(stepId)}"
+                data-direction="up"
+                title="上移"
+                aria-label="上移步骤"
+                ${(isFirst || saving) ? 'disabled' : ''}
+              >
+                ${svgIcon('chevron-up', 12)}
+              </button>
+              <button
+                type="button"
+                class="rp-progress-row-btn"
+                data-action="move-progress-step"
+                data-step-id="${escapeHtml(stepId)}"
+                data-direction="down"
+                title="下移"
+                aria-label="下移步骤"
+                ${(isLast || saving) ? 'disabled' : ''}
+              >
+                ${svgIcon('chevron-down', 12)}
+              </button>
+              <button
+                type="button"
+                class="rp-progress-row-btn is-danger"
+                data-action="delete-progress-step"
+                data-step-id="${escapeHtml(stepId)}"
+                title="删除步骤"
+                aria-label="删除步骤"
+                ${saving ? 'disabled' : ''}
+              >
+                ${svgIcon('trash', 11)}
+              </button>
+            </div>
+          </li>`;
+        }).join('')}
+      </ol>
+      ${addFormHtml}
+    `;
+  }
+
+  return `
+    <section class="rp-panel rp-progress-card ${collapsed ? 'is-collapsed' : ''}" aria-label="推进进度 Progress">
+      <div class="rp-panel-head rp-progress-head">
+        <button
+          type="button"
+          class="rp-progress-toggle"
+          data-action="toggle-progress-collapse"
+          aria-expanded="${collapsed ? 'false' : 'true'}"
+        >
+          <span class="rp-progress-title">Progress</span>
+          ${svgIcon(collapsed ? 'chevron-right' : 'chevron-down', 14, 'rp-progress-chevron')}
+          ${total > 0 ? `<span class="rp-count-pill rp-progress-pill">${done}/${total}</span>` : ''}
+          ${source === 'conversation' ? '<span class="rp-progress-sync-badge" title="自动识别自最近对话的步骤计划">对话同步</span>' : ''}
+        </button>
+        <div class="rp-progress-head-actions">
+          ${syncedConv ? `
+            <button
+              type="button"
+              class="rp-icon-btn rp-progress-head-btn"
+              data-action="sync-progress-conv"
+              title="从对话「${escapeHtml(syncedConv.conversationTitle || '最近对话')}」同步最新进度"
+              aria-label="同步对话进度"
+              ${saving ? 'disabled' : ''}
+            >
+              ${svgIcon('refresh', 13)}
+            </button>
+          ` : ''}
+          <button
+            type="button"
+            class="rp-icon-btn rp-progress-head-btn"
+            data-action="start-add-progress"
+            title="添加推进步骤"
+            aria-label="添加推进步骤"
+            ${saving ? 'disabled' : ''}
+          >
+            ${svgIcon('plus', 14)}
+          </button>
+        </div>
+      </div>
+      <div class="rp-progress-bar-track" role="progressbar" aria-valuenow="${percent}" aria-valuemin="0" aria-valuemax="100" aria-label="总体进度 ${percent}%">
+        <div class="rp-progress-bar-fill" style="width:${percent}%;"></div>
+      </div>
+      ${!collapsed ? `<div class="rp-panel-body rp-progress-body">${bodyContent}</div>` : ''}
     </section>
   `;
 }
@@ -708,12 +1139,13 @@ export function renderProjectDetail(state) {
 
       <div class="rp-detail-grid">
         <div class="rp-detail-main">
-          ${renderComposerCard(state)}
+          ${renderComposerCard(state, detail || {}, project)}
           ${renderOutputsPanel(state, detail || {})}
-          ${renderRecentsPanel(state, detail || {})}
+          ${renderRecentsPanel(state, detail || {}, project)}
         </div>
 
         <aside class="rp-detail-rail" aria-label="项目元信息">
+          ${renderProgressCard(state, detail || {})}
           ${renderInstructionsCard(state, detail || {}, project)}
           ${renderMemoryCard(state, detail || {})}
           ${renderContextCard(state, project)}

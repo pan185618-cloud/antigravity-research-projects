@@ -27,6 +27,7 @@ import { loadAutomations, matchAutomationsForProject } from '../src/lib/automati
 import {
   buildSidecarLinks,
   createConversationViaBridge,
+  extractConversationDeliverables,
   getBridgeStatus,
   loadConversationsByProject,
 } from '../src/lib/conversations.mjs';
@@ -39,9 +40,24 @@ import {
 } from '../src/lib/models.mjs';
 import { loadNativeProjects } from '../src/lib/native-projects.mjs';
 import {
+  groupOutputsWithVersions,
+  markOutputManual,
+  readOutputsIndex,
+  syncObservedOutputs,
+  unmarkOutput,
+} from '../src/lib/outputs-index.mjs';
+import {
   generateFilePreview,
   openLocalPath,
 } from '../src/lib/preview-engine.mjs';
+import {
+  PROGRESS_TEMPLATES,
+  computeProgressStats,
+  extractLatestConversationSteps,
+  readProjectProgress,
+  readProjectProgressSummary,
+  updateProjectProgress,
+} from '../src/lib/progress.mjs';
 import {
   addExtraFolder,
   addResearchRoot,
@@ -49,6 +65,7 @@ import {
   deleteCustomProject,
   getEffectiveResearchRoots,
   getPreferredModel,
+  getUiState,
   mergeProjects,
   readProjectStore,
   removeExtraFolder,
@@ -56,6 +73,7 @@ import {
   resetResearchRoots,
   setPreferredModel,
   updateProjectMeta,
+  updateUiState,
 } from '../src/lib/project-store.mjs';
 import {
   AUXILIARY_DIR_NAMES,
@@ -65,6 +83,8 @@ import {
 } from '../src/lib/research-roots.mjs';
 import {
   assertPathInProject,
+  buildProjectOutputsView,
+  classifyDeliverable,
   readInstructions,
   readMemory,
   scanProjectOutputs,
@@ -454,6 +474,59 @@ try {
     assert.equal(getPreferredModel(readProjectStore({ dataDir })), 'gemini-4-neon-high');
     setPreferredModel(dataDir, '');
     assert.equal(getPreferredModel(readProjectStore({ dataDir })), '');
+
+    // UI state persistence: projectOrder + overviewSort + validation
+    const uiDataDir = join(rootTmp, 'ui-state-unit-data');
+    mkdirSync(uiDataDir, { recursive: true });
+    assert.deepEqual(getUiState(readProjectStore({ dataDir: uiDataDir })), {
+      pinnedOrder: [],
+      expandedProjectIds: [],
+      projectOrder: [],
+      overviewSort: 'recent',
+    });
+
+    const uiUpdated = updateUiState(uiDataDir, {
+      pinnedOrder: ['p-b', 'p-a', 'p-b'],
+      expandedProjectIds: ['p-a', '  '],
+      projectOrder: ['p-c', 'p-a', 'p-b', 'p-a', '', 42],
+      overviewSort: 'manual',
+    });
+    assert.deepEqual(uiUpdated, {
+      pinnedOrder: ['p-b', 'p-a'],
+      expandedProjectIds: ['p-a'],
+      projectOrder: ['p-c', 'p-a', 'p-b'],
+      overviewSort: 'manual',
+    });
+    assert.deepEqual(getUiState(readProjectStore({ dataDir: uiDataDir })), uiUpdated);
+
+    // Partial update preserves existing projectOrder
+    const uiPartial = updateUiState(uiDataDir, { overviewSort: 'conversations' });
+    assert.deepEqual(uiPartial.projectOrder, ['p-c', 'p-a', 'p-b']);
+    assert.equal(uiPartial.overviewSort, 'conversations');
+
+    // Invalid overviewSort is rejected without mutating stored state
+    assert.throws(
+      () => updateUiState(uiDataDir, { overviewSort: 'invalid_sort' }),
+      (err) => err.code === 'EINVAL'
+    );
+    assert.throws(
+      () => updateUiState(uiDataDir, { overviewSort: '' }),
+      (err) => err.code === 'EINVAL'
+    );
+    assert.equal(getUiState(readProjectStore({ dataDir: uiDataDir })).overviewSort, 'conversations');
+
+    // projectOrder caps at 500 unique items
+    const manyIds = Array.from({ length: 525 }, (_, i) => `proj-${i}`);
+    const uiCapped = updateUiState(uiDataDir, { projectOrder: manyIds });
+    assert.equal(uiCapped.projectOrder.length, 500);
+    assert.equal(uiCapped.projectOrder[0], 'proj-0');
+    assert.equal(uiCapped.projectOrder[499], 'proj-499');
+
+    // deleteCustomProject cleans up projectOrder as well
+    const tempCustom = createCustomProject({ name: '临时排序清理课题' }, { dataDir: uiDataDir });
+    updateUiState(uiDataDir, { projectOrder: [tempCustom.id, 'p-a'] });
+    deleteCustomProject(tempCustom.id, { dataDir: uiDataDir });
+    assert.deepEqual(getUiState(readProjectStore({ dataDir: uiDataDir })).projectOrder, ['p-a']);
   });
 
   // 2b. Models parser & listAvailableModels tests
@@ -746,7 +819,7 @@ try {
   });
 
   // 8. End-to-end MCP Server test via StdioClientTransport
-  await runTest('MCP server E2E: resource + all 13 tools + security rejections over StdioClientTransport', async () => {
+  await runTest('MCP server E2E: resource + all 17 tools + tool name length guard + security rejections over StdioClientTransport', async () => {
     const fakeCsrf = 'csrf-e2e-secret-xyz123456';
     const mockLs = await startMockLanguageServer(fakeCsrf);
     const bridge = await startBridgeServer({
@@ -785,7 +858,7 @@ try {
       const resRead = await client.readResource({ uri: 'ui://antigravity-research-projects/app.html' });
       assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
 
-      // 13 Tools check
+      // 17 Tools check + Antigravity internal full tool name <= 64 guard
       const { tools } = await client.listTools();
       const expectedTools = [
         'open_research_projects',
@@ -801,8 +874,24 @@ try {
         'rp_open_local',
         'rp_create_conversation',
         'rp_manage_roots',
+        'rp_mark_output',
+        'rp_list_project_convs',
+        'rp_update_ui_state',
+        'rp_manage_progress',
       ];
-      assert.equal(tools.length, 13, `Expected 13 tools, got ${tools.length}`);
+      assert.equal(tools.length, 17, `Expected 17 tools, got ${tools.length}`);
+      for (const tool of tools) {
+        const fullName = `mcp_antigravity-research-projects_rp_${tool.name}`;
+        assert.ok(
+          fullName.length <= 64,
+          `Tool full name exceeds 64 chars (${fullName.length}): ${fullName}`
+        );
+        assert.match(
+          fullName,
+          /^[a-zA-Z0-9_-]{1,64}$/,
+          `Tool full name has invalid characters: ${fullName}`
+        );
+      }
       for (const name of expectedTools) {
         const tool = tools.find((t) => t.name === name);
         assert.ok(tool, `Missing tool: ${name}`);
@@ -826,6 +915,10 @@ try {
       assert.equal(openRes.structuredContent.availableModels[0].id, '');
       assert.equal(openRes.structuredContent.availableModels[0].isDefault, true);
       assert.equal(openRes.structuredContent.preferredModel, '');
+      assert.ok(Array.isArray(openRes.structuredContent.pinnedOrder));
+      assert.ok(Array.isArray(openRes.structuredContent.expandedProjectIds));
+      assert.ok(Array.isArray(openRes.structuredContent.projectOrder));
+      assert.equal(openRes.structuredContent.overviewSort, 'recent');
 
       // 2. rp_bootstrap
       const bootRes = await client.callTool({ name: 'rp_bootstrap', arguments: {} });
@@ -836,6 +929,10 @@ try {
       assert.ok(Array.isArray(bootRes.structuredContent.availableModels));
       assert.equal(bootRes.structuredContent.availableModels[0].id, '');
       assert.equal(bootRes.structuredContent.preferredModel, '');
+      assert.ok(Array.isArray(bootRes.structuredContent.pinnedOrder));
+      assert.ok(Array.isArray(bootRes.structuredContent.expandedProjectIds));
+      assert.ok(Array.isArray(bootRes.structuredContent.projectOrder));
+      assert.equal(bootRes.structuredContent.overviewSort, 'recent');
 
       // 3. rp_get_project_detail
       const detailRes = await client.callTool({
@@ -844,8 +941,12 @@ try {
       });
       assert.equal(detailRes.structuredContent.ok, true);
       assert.equal(detailRes.structuredContent.conversations.length, 1);
-      assert.ok(detailRes.structuredContent.outputs.length >= 5);
+      assert.ok(detailRes.structuredContent.outputs.length >= 4);
+      assert.ok(detailRes.structuredContent.allFiles.length >= 5);
+      assert.ok(detailRes.structuredContent.outputsMeta.totalFound >= 5);
       assert.equal(detailRes.structuredContent.automations.length, 1);
+      assert.equal(typeof detailRes.structuredContent.contextSummary.folderCount, 'number');
+      assert.equal(detailRes.structuredContent.contextSummary.automationCount, 1);
 
       // 4. rp_create_project
       const createRes = await client.callTool({
@@ -1369,6 +1470,922 @@ try {
       const rootsReset = await client.callTool({ name: 'rp_manage_roots', arguments: { action: 'reset' } });
       assert.equal(rootsReset.structuredContent.ok, true);
       assert.deepEqual(rootsReset.structuredContent.researchRoots, [resolve(e2eRoot)]);
+    } finally {
+      await client.close();
+      await bridge.close();
+      await mockLs.close();
+    }
+  });
+
+  // 12. v1.1 P0-1 Unit & Index test: deliverable classification, noise filtering, manual mark/unmark, sha256 dedup & version groups
+  await runTest('v1.1 P0-1: deliverable classification, noise filtering, manual mark/unmark, sha256 dedup & version grouping', () => {
+    // Classification rules & false-positive guards
+    assert.equal(classifyDeliverable({ name: 'handoff_2026_12.md', relPath: 'handoff_2026_12.md', ext: '.md' }).isNoise, true);
+    assert.equal(classifyDeliverable({ name: '交接记录.md', relPath: '交接记录.md', ext: '.md' }).isNoise, true);
+    assert.equal(classifyDeliverable({ name: 'draft_notes.md', relPath: 'draft_notes.md', ext: '.md' }).isNoise, true);
+    assert.equal(classifyDeliverable({ name: 'check.md', relPath: '99_audit/check.md', ext: '.md' }).isNoise, true);
+    assert.equal(classifyDeliverable({ name: 'ophthalmology_report.md', relPath: 'ophthalmology_report.md', ext: '.md' }).isNoise, false);
+    assert.equal(classifyDeliverable({ name: 'ophthalmology_report.md', relPath: 'ophthalmology_report.md', ext: '.md' }).isDeliverable, true);
+    assert.equal(classifyDeliverable({ name: 'threshold_table.csv', relPath: 'threshold_table.csv', ext: '.csv' }).isNoise, false);
+    assert.equal(classifyDeliverable({ name: 'threshold_table.csv', relPath: 'threshold_table.csv', ext: '.csv' }).isDeliverable, true);
+    assert.equal(classifyDeliverable({ name: 'random_notes.md', relPath: 'random_notes.md', ext: '.md' }).isDeliverable, false);
+
+    const p01DataDir = join(rootTmp, 'p01-data');
+    const p01WsDir = join(rootTmp, 'p01-workspace');
+    const p01BrainDir = join(rootTmp, '.gemini', 'antigravity', 'brain', 'conv-p01');
+    mkdirSync(p01DataDir, { recursive: true });
+    mkdirSync(join(p01WsDir, 'outputs'), { recursive: true });
+    mkdirSync(join(p01WsDir, '99_audit'), { recursive: true });
+    mkdirSync(p01BrainDir, { recursive: true });
+
+    const finalReportPath = join(p01WsDir, 'outputs', '临床预测模型终稿.md');
+    const finalReportV1 = '# 临床预测模型终稿 v1\nAUC = 0.81 (95% CI: 0.77-0.85)\n';
+    writeFileSync(finalReportPath, finalReportV1, 'utf8');
+
+    // Duplicate content in brain dir should deduplicate via sha256 preferring workspace file
+    const brainDupPath = join(p01BrainDir, '临床预测模型终稿.md');
+    writeFileSync(brainDupPath, finalReportV1, 'utf8');
+
+    const handoffPath = join(p01WsDir, 'handoff_session.md');
+    writeFileSync(handoffPath, '# session handoff noise\n', 'utf8');
+    const draftPath = join(p01WsDir, 'draft_ideas.md');
+    writeFileSync(draftPath, '# rough draft\n', 'utf8');
+    const auditNoisePath = join(p01WsDir, '99_audit', 'audit_report.md');
+    writeFileSync(auditNoisePath, '# audit log\n', 'utf8');
+    const refNotePath = join(p01WsDir, 'coding_notes.md');
+    writeFileSync(refNotePath, '# 协变量清洗备忘\n', 'utf8');
+
+    const fakeConvs = [
+      {
+        id: 'conv-p01',
+        title: '预测模型初版',
+        lastModifiedTime: '2026-12-04T09:00:00.000Z',
+        outputs: [
+          {
+            path: brainDupPath,
+            relativePath: '临床预测模型终稿.md',
+            rootFolder: p01BrainDir,
+            name: '临床预测模型终稿.md',
+            ext: '.md',
+            category: 'markdown',
+            size: Buffer.byteLength(finalReportV1),
+            mtimeMs: Date.now() - 5000,
+            mtimeIso: new Date(Date.now() - 5000).toISOString(),
+            source: 'brain',
+            isBrain: true,
+          },
+        ],
+        deliverables: [],
+      },
+    ];
+
+    const view1 = buildProjectOutputsView({
+      dataDir: p01DataDir,
+      projectId: 'proj-p01',
+      folders: [{ path: p01WsDir }],
+      conversations: fakeConvs,
+    });
+    assert.equal(view1.deliverables.length, 1, 'Only non-noise core deliverable should be in deliverables');
+    assert.equal(view1.deliverables[0].path, realpathSync(finalReportPath), 'sha256 dedup should prefer workspace path over brain copy');
+    assert.equal(view1.outputsMeta.deliverableCount, 1);
+    assert.ok(view1.outputsMeta.filteredCount >= 4);
+    assert.equal(view1.outputsMeta.manualCount, 0);
+    assert.equal(view1.deliverables.some((d) => d.name.includes('handoff') || d.name.includes('draft')), false);
+
+    // Modify finalReportPath to trigger a new sha256 version group on same relPath
+    writeFileSync(finalReportPath, '# 临床预测模型终稿 v2\nAUC = 0.83 (95% CI: 0.79-0.87)\n', 'utf8');
+    const viewV2 = buildProjectOutputsView({
+      dataDir: p01DataDir,
+      projectId: 'proj-p01',
+      folders: [{ path: p01WsDir }],
+      conversations: [],
+    });
+    const versioned = viewV2.deliverables.find((d) => d.path === realpathSync(finalReportPath));
+    assert.ok(versioned);
+    assert.equal(versioned.versionCount, 2, 'Updated file with new sha256 should produce versionCount=2');
+    assert.equal(versioned.previousVersions.length, 1);
+
+    // Manual mark promotes reference note to deliverables; unmark hides it without bounce-back
+    markOutputManual(p01DataDir, 'proj-p01', { path: refNotePath, relPath: 'coding_notes.md' }, { title: '关键清洗口径' });
+    const viewMarked = buildProjectOutputsView({
+      dataDir: p01DataDir,
+      projectId: 'proj-p01',
+      folders: [{ path: p01WsDir }],
+      conversations: [],
+    });
+    const markedItem = viewMarked.deliverables.find((d) => d.path === realpathSync(refNotePath));
+    assert.ok(markedItem, 'Manually marked file must appear in deliverables');
+    assert.equal(markedItem.isManual, true);
+    assert.equal(markedItem.source, 'manual');
+    assert.equal(markedItem.title, '关键清洗口径');
+    assert.equal(viewMarked.outputsMeta.manualCount, 1);
+
+    unmarkOutput(p01DataDir, 'proj-p01', refNotePath);
+    const viewUnmarked = buildProjectOutputsView({
+      dataDir: p01DataDir,
+      projectId: 'proj-p01',
+      folders: [{ path: p01WsDir }],
+      conversations: [],
+    });
+    assert.equal(viewUnmarked.deliverables.some((d) => d.path === realpathSync(refNotePath)), false);
+    assert.equal(viewUnmarked.outputsMeta.manualCount, 0);
+
+    // Direct groupOutputsWithVersions check for outputs-index module
+    const idx = readOutputsIndex(p01DataDir, 'proj-p01');
+    assert.ok(idx.entries.length >= 2);
+    syncObservedOutputs(p01DataDir, 'proj-p01', []);
+    const grouped = groupOutputsWithVersions(idx.entries);
+    assert.ok(grouped.some((g) => g.versionCount === 2));
+  });
+
+  // 13. v1.1 E2E MCP test: P0-1 rp_mark_output, P0-2 Recents deliverables capsules, P0-3 pagination & ui state, P0-4 context injection + no-bridge fallback
+  await runTest('v1.1 MCP E2E: rp_mark_output, P0-2 Recents deliverables, P0-3 conv pagination & ui_state, P0-4 context injection', async () => {
+    const v11DataDir = join(rootTmp, 'v11-data');
+    const v11ProjectsDir = join(rootTmp, 'v11-projects');
+    const v11BrainDir = join(rootTmp, 'v11-brain');
+    const v11DbPath = join(rootTmp, 'v11-summaries.db');
+    const v11WsA = join(rootTmp, 'v11-ws-a');
+    const v11WsB = join(rootTmp, 'v11-ws-b');
+    mkdirSync(v11DataDir, { recursive: true });
+    mkdirSync(v11ProjectsDir, { recursive: true });
+    mkdirSync(v11BrainDir, { recursive: true });
+    mkdirSync(join(v11WsA, 'reports'), { recursive: true });
+    mkdirSync(v11WsB, { recursive: true });
+
+    // Workspace A files: deliverables, noise, reference
+    const wsAReport = join(v11WsA, 'reports', '最终分析报告.md');
+    const wsATable = join(v11WsA, 'reports', 'table2_sensitivity.xlsx');
+    const wsANoise = join(v11WsA, 'handoff_2026.md');
+    const wsARef = join(v11WsA, 'covariates_memo.md');
+    writeFileSync(wsAReport, '# 最终分析报告\nHR = 1.32 (95% CI: 1.09-1.60)\n', 'utf8');
+    writeFileSync(wsATable, XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+    writeFileSync(wsANoise, '# handoff temp log\n', 'utf8');
+    writeFileSync(wsARef, '# 普通协变量备忘\n', 'utf8');
+
+    // Long AGENTS.md (> 800 chars) to test 800-char truncation in P0-4
+    const longInstructions = `# 眼科流行病学项目规范\n${'核心原则：必须报告效应量与95%CI。'.repeat(60)}\nTAIL_MARKER_SHOULD_BE_TRUNCATED`;
+    writeFileSync(join(v11WsA, 'AGENTS.md'), longInstructions, 'utf8');
+
+    // 10 memory entries to test "recent 8 entries" slicing in P0-4
+    for (let i = 1; i <= 10; i += 1) {
+      updateMemory(
+        v11WsA,
+        'v11-proj-a',
+        { action: 'add', tag: `口径${i}`, text: `科研记忆条目_${i}` },
+        { dataDir: v11DataDir }
+      );
+    }
+
+    // Two native projects for pinnedOrder & pagination tests
+    writeFileSync(
+      join(v11ProjectsDir, 'v11-proj-a.json'),
+      JSON.stringify({
+        id: 'v11-proj-a',
+        name: '环境与白内障队列',
+        projectResources: { resources: [{ folderUri: pathToFileURL(v11WsA).href }] },
+      }),
+      'utf8'
+    );
+    writeFileSync(
+      join(v11ProjectsDir, 'v11-proj-b.json'),
+      JSON.stringify({
+        id: 'v11-proj-b',
+        name: '晶状体OCT影像课题',
+        projectResources: { resources: [{ folderUri: pathToFileURL(v11WsB).href }] },
+      }),
+      'utf8'
+    );
+
+    // 4 conversations for v11-proj-a
+    const dbV11 = new DatabaseSync(v11DbPath);
+    dbV11.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT "",
+        source text NOT NULL DEFAULT "",
+        project_id text NOT NULL DEFAULT "",
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        not_fully_idle numeric NOT NULL DEFAULT 0,
+        killed numeric NOT NULL DEFAULT 0,
+        last_user_input_time datetime NOT NULL,
+        group_id text NOT NULL DEFAULT ""
+      );
+    `);
+    const insV11 = dbV11.prepare(`
+      INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, source, project_id, parent_conversation_id,
+        killed, last_user_input_time
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const wsAUri = JSON.stringify([pathToFileURL(v11WsA).href]);
+    insV11.run('v11-c1', '对话1-终稿撰写', '完成最终报告与敏感性分析表', 12, '2026-12-04 12:00:00+00:00', wsAUri, 'IDLE', '', 'v11-proj-a', '', 0, '2026-12-04 11:59:00+00:00');
+    insV11.run('v11-c2', '对话2-模型校准', '检查校准曲线', 8, '2026-12-03 12:00:00+00:00', wsAUri, 'IDLE', '', 'v11-proj-a', '', 0, '2026-12-03 11:59:00+00:00');
+    insV11.run('v11-c3', '对话3-数据清洗', '剔除缺失基线', 6, '2026-12-02 12:00:00+00:00', wsAUri, 'IDLE', '', 'v11-proj-a', '', 0, '2026-12-02 11:59:00+00:00');
+    insV11.run('v11-c4', '对话4-立项讨论', '拟定研究假设', 4, '2026-12-01 12:00:00+00:00', wsAUri, 'IDLE', '', 'v11-proj-a', '', 0, '2026-12-01 11:59:00+00:00');
+    dbV11.close();
+
+    // Transcript for v11-c1 referencing deliverable, noise handoff, and out-of-scope secret
+    const c1LogsDir = join(v11BrainDir, 'v11-c1', '.system_generated', 'logs');
+    mkdirSync(c1LogsDir, { recursive: true });
+    const c1Transcript = [
+      JSON.stringify({
+        tool_calls: [
+          { name: 'write_file', args: { Path: JSON.stringify(wsAReport) } },
+          { name: 'write_file', args: { Path: wsANoise } },
+          { name: 'write_file', args: { Path: secretFilePath } },
+        ],
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        content: `已生成表格：${buildSidecarLinks(wsATable).sidecarMarkdownLink}`,
+      }),
+    ].join('\n');
+    writeFileSync(join(c1LogsDir, 'transcript.jsonl'), `${c1Transcript}\n`, 'utf8');
+
+    // Direct unit check on extractConversationDeliverables
+    const extracted = extractConversationDeliverables('v11-c1', {
+      brainDir: v11BrainDir,
+      allowedRoots: [v11WsA],
+      conversationTitle: '对话1-终稿撰写',
+    });
+    assert.equal(extracted.deliverableCount, 2);
+    const extractedNames = extracted.deliverables.map((d) => d.name);
+    assert.ok(extractedNames.includes('最终分析报告.md'));
+    assert.ok(extractedNames.includes('table2_sensitivity.xlsx'));
+    assert.ok(!extractedNames.includes('handoff_2026.md'));
+    assert.ok(!extractedNames.includes('secret.md'));
+
+    // Start MCP server WITHOUT bridge first to verify P0-4 no-bridge fallback still injects [项目上下文],
+    // then start bridge to verify live forwarding + P0-1/P0-2/P0-3/P0-4 E2E.
+    const client = new Client({ name: 'self-test-v11-client', version: '1.1.0' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [join(PLUGIN_ROOT, 'src', 'server.mjs')],
+      env: {
+        ...process.env,
+        RESEARCH_PROJECTS_DATA_DIR: v11DataDir,
+        RESEARCH_PROJECTS_PROJECTS_DIR: v11ProjectsDir,
+        RESEARCH_PROJECTS_SUMMARIES_DB: v11DbPath,
+        RESEARCH_PROJECTS_BRAIN_DIR: v11BrainDir,
+        RESEARCH_PROJECTS_SIDECARS_DIR: sidecarsDir,
+        RESEARCH_PROJECTS_CONFIG_JSON: configJsonPath,
+        RESEARCH_PROJECTS_PLUGINS_DIR: pluginsDir,
+        RESEARCH_PROJECTS_ROOTS: '',
+        RESEARCH_PROJECTS_OPEN_DRY_RUN: '1',
+        RESEARCH_PROJECTS_SKIP_AGY_MODELS: '1',
+        ANTIGRAVITY_LS_ADDRESS: '',
+        ANTIGRAVITY_CSRF_TOKEN: '',
+      },
+    });
+
+    const fakeCsrf = 'csrf-v11-secret-token-456';
+    const mockLs = await startMockLanguageServer(fakeCsrf);
+    let bridge = null;
+
+    try {
+      await client.connect(transport);
+
+      // P0-4 No-bridge fallback check: composedPrompt must include [项目上下文], truncated AGENTS.md (<=800), and recent 8 memories
+      const noBridgeConv = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: 'v11-proj-a',
+          prompt: '请帮我核查 Table 2 的敏感性分析结果',
+        },
+      });
+      assert.equal(noBridgeConv.isError, true);
+      const composed = noBridgeConv.structuredContent.composedPrompt;
+      assert.ok(composed.includes('[项目上下文]'));
+      assert.ok(composed.includes('环境与白内障队列'));
+      assert.ok(composed.includes(v11WsA));
+      assert.ok(composed.includes('眼科流行病学项目规范'));
+      assert.ok(!composed.includes('TAIL_MARKER_SHOULD_BE_TRUNCATED'), 'AGENTS.md should be truncated to 800 chars');
+      assert.ok(composed.includes('科研记忆条目_10'));
+      assert.ok(composed.includes('科研记忆条目_3'));
+      assert.ok(!composed.includes('科研记忆条目_2'), 'Only recent 8 memories should be injected');
+      assert.equal(noBridgeConv.structuredContent.contextSummary.hasInstructions, true);
+      assert.equal(noBridgeConv.structuredContent.contextSummary.memoryCount, 10);
+      assert.equal(noBridgeConv.structuredContent.contextInjected, true);
+      assert.ok(typeof noBridgeConv.structuredContent.openHint === 'string' && noBridgeConv.structuredContent.openHint.length > 0);
+
+      // Start bridge for live E2E tests
+      bridge = await startBridgeServer({
+        dataDir: v11DataDir,
+        lsAddress: mockLs.address,
+        csrfToken: fakeCsrf,
+      });
+
+      // P0-1 & P0-2: rp_get_project_detail returns filtered deliverables, allFiles, outputsMeta, contextSummary, and precise conv deliverables
+      const detail = await client.callTool({
+        name: 'rp_get_project_detail',
+        arguments: { projectId: 'v11-proj-a' },
+      });
+      const d = detail.structuredContent;
+      assert.equal(d.ok, true);
+      assert.equal(d.outputs.length, 2);
+      assert.equal(d.allFiles.length, 5);
+      assert.deepEqual(d.outputsMeta, {
+        totalFound: 5,
+        deliverableCount: 2,
+        filteredCount: 3,
+        manualCount: 0,
+      });
+      assert.equal(d.outputs.some((o) => o.name === 'handoff_2026.md'), false);
+      assert.equal(d.contextSummary.folderCount, 1);
+      assert.equal(d.contextSummary.hasInstructions, true);
+      assert.equal(d.contextSummary.instructionsChars, longInstructions.trim().length);
+      assert.equal(d.contextSummary.memoryCount, 10);
+
+      const conv1 = d.conversations.find((c) => c.id === 'v11-c1');
+      assert.ok(conv1);
+      assert.equal(conv1.deliverableCount, 2);
+      assert.equal(conv1.deliverables.length, 2);
+
+      // includeAllFiles: false suppresses allFiles while preserving outputsMeta
+      const detailNoAll = await client.callTool({
+        name: 'rp_get_project_detail',
+        arguments: { projectId: 'v11-proj-a', includeAllFiles: false },
+      });
+      assert.deepEqual(detailNoAll.structuredContent.allFiles, []);
+      assert.equal(detailNoAll.structuredContent.outputsMeta.totalFound, 5);
+
+      // P0-1 rp_mark_output: mark, unmark, and path-scope security rejection
+      const markOutOfScope = await client.callTool({
+        name: 'rp_mark_output',
+        arguments: { projectId: 'v11-proj-a', filePath: secretFilePath, action: 'mark' },
+      });
+      assert.equal(markOutOfScope.isError, true);
+      assert.equal(markOutOfScope.structuredContent.code, 'EACCES_OUT_OF_SCOPE');
+
+      const markRes = await client.callTool({
+        name: 'rp_mark_output',
+        arguments: { projectId: 'v11-proj-a', filePath: wsARef, action: 'mark', title: '协变量定稿备忘' },
+      });
+      assert.equal(markRes.structuredContent.ok, true);
+      assert.equal(markRes.structuredContent.outputsMeta.deliverableCount, 3);
+      assert.equal(markRes.structuredContent.outputsMeta.manualCount, 1);
+      const markedOutput = markRes.structuredContent.outputs.find((o) => o.name === 'covariates_memo.md');
+      assert.ok(markedOutput && markedOutput.isManual === true && markedOutput.title === '协变量定稿备忘');
+
+      const unmarkRes = await client.callTool({
+        name: 'rp_mark_output',
+        arguments: { projectId: 'v11-proj-a', filePath: wsARef, action: 'unmark' },
+      });
+      assert.equal(unmarkRes.structuredContent.ok, true);
+      assert.equal(unmarkRes.structuredContent.outputsMeta.deliverableCount, 2);
+      assert.equal(unmarkRes.structuredContent.outputsMeta.manualCount, 0);
+
+      // P0-3 rp_list_project_convs pagination
+      const page1 = await client.callTool({
+        name: 'rp_list_project_convs',
+        arguments: { projectId: 'v11-proj-a', limit: 2, offset: 0 },
+      });
+      assert.equal(page1.structuredContent.ok, true);
+      assert.equal(page1.structuredContent.projectId, 'v11-proj-a');
+      assert.equal(page1.structuredContent.total, 4);
+      assert.equal(page1.structuredContent.hasMore, true);
+      assert.deepEqual(
+        page1.structuredContent.conversations.map((c) => c.id),
+        ['v11-c1', 'v11-c2']
+      );
+      assert.equal(page1.structuredContent.conversations[0].deliverableCount, 2);
+
+      const page2 = await client.callTool({
+        name: 'rp_list_project_convs',
+        arguments: { projectId: 'v11-proj-a', limit: 2, offset: 2 },
+      });
+      assert.equal(page2.structuredContent.ok, true);
+      assert.equal(page2.structuredContent.total, 4);
+      assert.equal(page2.structuredContent.hasMore, false);
+      assert.deepEqual(
+        page2.structuredContent.conversations.map((c) => c.id),
+        ['v11-c3', 'v11-c4']
+      );
+
+      // P0-3 rp_update_ui_state persistence + pinnedOrder/projectOrder/overviewSort in rp_bootstrap & open_research_projects
+      await client.callTool({ name: 'rp_update_project', arguments: { projectId: 'v11-proj-a', pinned: true } });
+      await client.callTool({ name: 'rp_update_project', arguments: { projectId: 'v11-proj-b', pinned: true } });
+      const uiRes = await client.callTool({
+        name: 'rp_update_ui_state',
+        arguments: {
+          pinnedOrder: ['v11-proj-b', 'v11-proj-a'],
+          expandedProjectIds: ['v11-proj-a'],
+          projectOrder: ['v11-proj-b', 'v11-proj-a', 'v11-proj-b'],
+          overviewSort: 'manual',
+        },
+      });
+      assert.equal(uiRes.structuredContent.ok, true);
+      assert.deepEqual(uiRes.structuredContent.pinnedOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.deepEqual(uiRes.structuredContent.expandedProjectIds, ['v11-proj-a']);
+      assert.deepEqual(uiRes.structuredContent.projectOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.equal(uiRes.structuredContent.overviewSort, 'manual');
+
+      // Invalid overviewSort must be rejected by MCP schema/handler without corrupting stored state
+      let invalidOverviewSortRejected = false;
+      try {
+        const badSortRes = await client.callTool({
+          name: 'rp_update_ui_state',
+          arguments: { overviewSort: 'invalid_sort_mode' },
+        });
+        invalidOverviewSortRejected = Boolean(badSortRes.isError);
+      } catch {
+        invalidOverviewSortRejected = true;
+      }
+      assert.equal(invalidOverviewSortRejected, true, 'Invalid overviewSort must be rejected');
+
+      const uiStateDirect = getUiState(readProjectStore({ dataDir: v11DataDir }));
+      assert.deepEqual(uiStateDirect.pinnedOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.deepEqual(uiStateDirect.expandedProjectIds, ['v11-proj-a']);
+      assert.deepEqual(uiStateDirect.projectOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.equal(uiStateDirect.overviewSort, 'manual');
+      updateUiState(v11DataDir, { expandedProjectIds: ['v11-proj-a', 'v11-proj-b'] });
+
+      const bootV11 = await client.callTool({ name: 'rp_bootstrap', arguments: {} });
+      assert.deepEqual(bootV11.structuredContent.pinnedOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.deepEqual(bootV11.structuredContent.expandedProjectIds, ['v11-proj-a', 'v11-proj-b']);
+      assert.deepEqual(bootV11.structuredContent.projectOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.equal(bootV11.structuredContent.overviewSort, 'manual');
+      assert.deepEqual(
+        bootV11.structuredContent.projects.slice(0, 2).map((p) => p.id),
+        ['v11-proj-b', 'v11-proj-a']
+      );
+
+      const openV11 = await client.callTool({ name: 'open_research_projects', arguments: {} });
+      assert.deepEqual(openV11.structuredContent.pinnedOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.deepEqual(openV11.structuredContent.expandedProjectIds, ['v11-proj-a', 'v11-proj-b']);
+      assert.deepEqual(openV11.structuredContent.projectOrder, ['v11-proj-b', 'v11-proj-a']);
+      assert.equal(openV11.structuredContent.overviewSort, 'manual');
+
+      // P0-4 live bridge create_conversation: default inject, avoid duplicate inject, and opt-out injectProjectContext: false
+      const liveConvInject = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: 'v11-proj-a',
+          prompt: '请评估异质性',
+        },
+      });
+      assert.equal(liveConvInject.structuredContent.ok, true);
+      assert.equal(liveConvInject.structuredContent.contextInjected, true);
+      assert.ok(liveConvInject.structuredContent.openHint.includes('左侧原生项目栏'));
+      assert.ok(mockLs.receivedRequests[0].body.prompt[0].text.includes('[项目上下文]'));
+
+      const liveConvNoDup = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: 'v11-proj-a',
+          prompt: '[项目上下文]\n自定义上下文\n\n继续分析',
+        },
+      });
+      assert.equal(liveConvNoDup.structuredContent.ok, true);
+      assert.equal(liveConvNoDup.structuredContent.contextInjected, false);
+      const noDupText = mockLs.receivedRequests[1].body.prompt[0].text;
+      assert.equal(noDupText.split('[项目上下文]').length - 1, 1, 'Should not duplicate [项目上下文] block');
+
+      const liveConvOptOut = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: 'v11-proj-a',
+          prompt: '纯问题不带上下文',
+          injectProjectContext: false,
+        },
+      });
+      assert.equal(liveConvOptOut.structuredContent.ok, true);
+      assert.equal(liveConvOptOut.structuredContent.contextInjected, false);
+      assert.equal(mockLs.receivedRequests[2].body.prompt[0].text, '纯问题不带上下文');
+    } finally {
+      await client.close();
+      if (bridge) await bridge.close();
+      await mockLs.close();
+    }
+  });
+
+  // 14. v1.1.1 Unit test: progress.mjs (extractLatestConversationSteps, templates, toggle cycle, takeover, persistence & fallback)
+  await runTest('v1.1.1 progress unit: update_steps parsing (string & array), templates, toggle cycle, seamless takeover & persistence', () => {
+    assert.equal(PROGRESS_TEMPLATES.length, 3);
+    assert.equal(PROGRESS_TEMPLATES.find((t) => t.id === 'research_paper').steps.length, 7);
+    assert.equal(PROGRESS_TEMPLATES.find((t) => t.id === 'grant_proposal').steps.length, 7);
+    assert.equal(PROGRESS_TEMPLATES.find((t) => t.id === 'data_analysis').steps.length, 5);
+
+    const progBrainDir = join(rootTmp, 'prog-unit-brain');
+    const progDataDir = join(rootTmp, 'prog-unit-data');
+    const progWsDir = join(rootTmp, 'prog-unit-ws');
+    mkdirSync(progBrainDir, { recursive: true });
+    mkdirSync(progDataDir, { recursive: true });
+    mkdirSync(progWsDir, { recursive: true });
+
+    // Conv 1: update_steps with JSON string args.steps (multiple records -> last wins)
+    const cStrLogs = join(progBrainDir, 'conv-steps-str', '.system_generated', 'logs');
+    mkdirSync(cStrLogs, { recursive: true });
+    const firstSteps = [
+      { title: '旧步骤1', status: 'done' },
+      { title: '旧步骤2', status: 'pending' },
+    ];
+    const latestSteps = [
+      { title: '清洗 CHARLS 基线', status: 'done' },
+      { title: '跳过冗余探索', status: 'skipped' },
+      { title: '拟合主效应 Cox 模型', status: 'in_progress' },
+      { title: '失败重试的敏感性分析', status: 'failed' },
+      { title: '非法状态应被忽略', status: 'bogus_status' },
+      { title: '撰写结果段', status: 'pending' },
+    ];
+    writeFileSync(
+      join(cStrLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-04T08:00:00.000Z',
+          tool_calls: [{ name: 'update_steps', args: { steps: JSON.stringify(firstSteps) } }],
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-04T09:30:00.000Z',
+          tool_calls: [{ name: 'update_steps', args: { steps: JSON.stringify(latestSteps) } }],
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // Conv 2: update_steps with array args.steps
+    const cArrLogs = join(progBrainDir, 'conv-steps-arr', '.system_generated', 'logs');
+    mkdirSync(cArrLogs, { recursive: true });
+    writeFileSync(
+      join(cArrLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        timestamp: '2026-12-04T07:00:00.000Z',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: [
+                { title: '数组步骤A', status: 'done' },
+                { title: '数组步骤B', status: 'pending' },
+              ],
+            },
+          },
+        ],
+      }) + '\n',
+      'utf8'
+    );
+
+    // String format extraction
+    const extractedStr = extractLatestConversationSteps(
+      [
+        { id: 'conv-no-steps', title: '空对话', lastModifiedTime: '2026-12-04T10:00:00.000Z' },
+        { id: 'conv-steps-str', title: '主分析对话', lastModifiedTime: '2026-12-04T09:30:00.000Z' },
+        { id: 'conv-steps-arr', title: '较早对话', lastModifiedTime: '2026-12-04T07:00:00.000Z' },
+      ],
+      { brainDir: progBrainDir }
+    );
+    assert.ok(extractedStr);
+    assert.equal(extractedStr.conversationId, 'conv-steps-str');
+    assert.equal(extractedStr.conversationTitle, '主分析对话');
+    assert.equal(extractedStr.steps.length, 5, 'Invalid status item should be excluded');
+    assert.deepEqual(
+      extractedStr.steps.map((s) => ({ title: s.title, status: s.status })),
+      [
+        { title: '清洗 CHARLS 基线', status: 'done' },
+        { title: '跳过冗余探索', status: 'done' },
+        { title: '拟合主效应 Cox 模型', status: 'in_progress' },
+        { title: '失败重试的敏感性分析', status: 'pending' },
+        { title: '撰写结果段', status: 'pending' },
+      ]
+    );
+
+    // Array format extraction
+    const extractedArr = extractLatestConversationSteps(
+      [{ id: 'conv-steps-arr', title: '数组对话', lastModifiedTime: '2026-12-04T07:00:00.000Z' }],
+      { brainDir: progBrainDir }
+    );
+    assert.ok(extractedArr);
+    assert.equal(extractedArr.steps.length, 2);
+    assert.equal(extractedArr.steps[0].title, '数组步骤A');
+    assert.equal(extractedArr.steps[0].status, 'done');
+
+    // Stats check
+    const stats = computeProgressStats(extractedStr.steps);
+    assert.deepEqual(stats, {
+      total: 5,
+      done: 2,
+      inProgress: 1,
+      pending: 2,
+      percent: 40,
+      currentStepTitle: '拟合主效应 Cox 模型',
+    });
+    const pendingOnlyStats = computeProgressStats([
+      { id: '1', title: '已完成步', status: 'done' },
+      { id: '2', title: '待办第一步', status: 'pending' },
+    ]);
+    assert.equal(pendingOnlyStats.currentStepTitle, '待办第一步');
+    assert.equal(pendingOnlyStats.percent, 50);
+
+    // Only scans at most 8 conversations
+    const manyConvs = [];
+    for (let i = 0; i < 8; i += 1) {
+      manyConvs.push({ id: `conv-empty-${i}`, title: `空${i}` });
+    }
+    manyConvs.push({ id: 'conv-steps-arr', title: '第9条应不扫' });
+    assert.equal(extractLatestConversationSteps(manyConvs, { brainDir: progBrainDir }), null);
+
+    // Auto read from conversation before manual file exists
+    const convList = [{ id: 'conv-steps-arr', title: '数组对话', lastModifiedTime: '2026-12-04T07:00:00.000Z' }];
+    const ctx = {
+      primaryFolder: progWsDir,
+      dataDir: progDataDir,
+      projectId: 'proj-prog-unit',
+      conversations: convList,
+      brainDir: progBrainDir,
+    };
+    const initial = readProjectProgress(ctx);
+    assert.equal(initial.source, 'conversation');
+    assert.equal(initial.steps.length, 2);
+    assert.equal(initial.filePath, join(realpathSync(progWsDir), '.agents', 'research-progress.json'));
+    assert.equal(existsSync(initial.filePath), false);
+
+    // Seamless takeover when toggling from source === 'conversation'
+    const stepBId = initial.steps[1].id;
+    const afterTakeover = updateProjectProgress(ctx, { action: 'toggle', stepId: stepBId });
+    assert.equal(afterTakeover.source, 'manual');
+    assert.equal(existsSync(afterTakeover.filePath), true);
+    assert.equal(statSync(afterTakeover.filePath).mode & 0o777, 0o600);
+    assert.equal(afterTakeover.steps[1].status, 'in_progress');
+    assert.equal(afterTakeover.stats.currentStepTitle, '数组步骤B');
+
+    // Toggle cycle: in_progress -> done -> pending -> in_progress
+    const tDone = updateProjectProgress(ctx, { action: 'toggle', stepId: stepBId });
+    assert.equal(tDone.steps[1].status, 'done');
+    assert.equal(tDone.stats.percent, 100);
+    const tPending = updateProjectProgress(ctx, { action: 'toggle', stepId: stepBId });
+    assert.equal(tPending.steps[1].status, 'pending');
+    const tInProg = updateProjectProgress(ctx, { action: 'toggle', stepId: stepBId });
+    assert.equal(tInProg.steps[1].status, 'in_progress');
+
+    // Apply template + add + edit + set_status + move + delete + sync_from_conversation + clear
+    const tplRes = updateProjectProgress(ctx, { action: 'apply_template', templateId: 'data_analysis' });
+    assert.equal(tplRes.source, 'manual');
+    assert.equal(tplRes.steps.length, 5);
+    assert.equal(tplRes.steps[0].title, '明确研究设计与变量口径');
+
+    const added = updateProjectProgress(ctx, { action: 'add', title: '补充亚组交互项检验', status: 'in_progress' });
+    assert.equal(added.steps.length, 6);
+    const newStepId = added.steps[5].id;
+    assert.equal(added.stats.currentStepTitle, '补充亚组交互项检验');
+
+    const edited = updateProjectProgress(ctx, { action: 'edit', stepId: newStepId, title: '补充敏感性与交互项检验' });
+    assert.equal(edited.steps[5].title, '补充敏感性与交互项检验');
+
+    const movedUp = updateProjectProgress(ctx, { action: 'move', stepId: newStepId, direction: 'up' });
+    assert.equal(movedUp.steps[4].id, newStepId);
+    const movedDown = updateProjectProgress(ctx, { action: 'move', stepId: newStepId, direction: 'down' });
+    assert.equal(movedDown.steps[5].id, newStepId);
+
+    const setDone = updateProjectProgress(ctx, { action: 'set_status', stepId: newStepId, status: 'done' });
+    assert.equal(setDone.steps[5].status, 'done');
+
+    const deleted = updateProjectProgress(ctx, { action: 'delete', stepId: newStepId });
+    assert.equal(deleted.steps.length, 5);
+
+    const syncedBack = updateProjectProgress(ctx, { action: 'sync_from_conversation' });
+    assert.equal(syncedBack.source, 'manual');
+    assert.equal(syncedBack.steps.length, 2);
+    assert.equal(syncedBack.steps[0].title, '数组步骤A');
+
+    const cleared = updateProjectProgress(ctx, { action: 'clear' });
+    assert.equal(cleared.source, 'empty');
+    assert.equal(cleared.steps.length, 0);
+
+    // Fallback to dataDir when primaryFolder is absent
+    const fallbackCtx = {
+      primaryFolder: null,
+      dataDir: progDataDir,
+      projectId: 'proj/fallback:01',
+      conversations: [],
+      brainDir: progBrainDir,
+    };
+    const fbApplied = updateProjectProgress(fallbackCtx, { action: 'apply_template', templateId: 'research_paper' });
+    assert.equal(fbApplied.source, 'manual');
+    assert.equal(fbApplied.steps.length, 7);
+    assert.ok(fbApplied.filePath.startsWith(join(progDataDir, 'projects')));
+    assert.equal(statSync(fbApplied.filePath).mode & 0o777, 0o600);
+    const fbSummary = readProjectProgressSummary(fallbackCtx);
+    assert.equal(fbSummary.total, 7);
+    assert.equal(fbSummary.currentStepTitle, '文献调研与选题口径');
+  });
+
+  // 15. v1.1.1 E2E MCP test: rp_manage_progress, progressSummary in bootstrap, contextSummary & [项目上下文] progress injection
+  await runTest('v1.1.1 MCP E2E: rp_manage_progress, bootstrap progressSummary, detail progress & context prompt injection', async () => {
+    const pDataDir = join(rootTmp, 'v111-data');
+    const pProjectsDir = join(rootTmp, 'v111-projects');
+    const pBrainDir = join(rootTmp, 'v111-brain');
+    const pDbPath = join(rootTmp, 'v111-summaries.db');
+    const pWsDir = join(rootTmp, 'v111-ws');
+    mkdirSync(pDataDir, { recursive: true });
+    mkdirSync(pProjectsDir, { recursive: true });
+    mkdirSync(pBrainDir, { recursive: true });
+    mkdirSync(pWsDir, { recursive: true });
+
+    writeFileSync(
+      join(pProjectsDir, 'v111-proj.json'),
+      JSON.stringify({
+        id: 'v111-proj',
+        name: '多国队列进度验证课题',
+        projectResources: { resources: [{ folderUri: pathToFileURL(pWsDir).href }] },
+      }),
+      'utf8'
+    );
+
+    const dbP = new DatabaseSync(pDbPath);
+    dbP.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT "",
+        source text NOT NULL DEFAULT "",
+        project_id text NOT NULL DEFAULT "",
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        not_fully_idle numeric NOT NULL DEFAULT 0,
+        killed numeric NOT NULL DEFAULT 0,
+        last_user_input_time datetime NOT NULL,
+        group_id text NOT NULL DEFAULT ""
+      );
+    `);
+    dbP
+      .prepare(`
+        INSERT INTO conversation_summaries (
+          conversation_id, title, preview, step_count, last_modified_time,
+          workspace_uris, status, source, project_id, parent_conversation_id,
+          killed, last_user_input_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        'v111-conv-1',
+        '队列步骤同步对话',
+        '推进中',
+        9,
+        '2026-12-04 11:00:00+00:00',
+        JSON.stringify([pathToFileURL(pWsDir).href]),
+        'IDLE',
+        '',
+        'v111-proj',
+        '',
+        0,
+        '2026-12-04 10:55:00+00:00'
+      );
+    dbP.close();
+
+    const pConvLogs = join(pBrainDir, 'v111-conv-1', '.system_generated', 'logs');
+    mkdirSync(pConvLogs, { recursive: true });
+    writeFileSync(
+      join(pConvLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        timestamp: '2026-12-04T11:00:00.000Z',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: '基线变量对齐', status: 'done' },
+                { title: 'Cox 比例风险主模型', status: 'in_progress' },
+                { title: '敏感性检验与绘图', status: 'pending' },
+              ]),
+            },
+          },
+        ],
+      }) + '\n',
+      'utf8'
+    );
+
+    const fakeCsrf = 'csrf-v111-secret-token-789';
+    const mockLs = await startMockLanguageServer(fakeCsrf);
+    const bridge = await startBridgeServer({
+      dataDir: pDataDir,
+      lsAddress: mockLs.address,
+      csrfToken: fakeCsrf,
+    });
+
+    const client = new Client({ name: 'self-test-v111-client', version: '1.1.1' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [join(PLUGIN_ROOT, 'src', 'server.mjs')],
+      env: {
+        ...process.env,
+        RESEARCH_PROJECTS_DATA_DIR: pDataDir,
+        RESEARCH_PROJECTS_PROJECTS_DIR: pProjectsDir,
+        RESEARCH_PROJECTS_SUMMARIES_DB: pDbPath,
+        RESEARCH_PROJECTS_BRAIN_DIR: pBrainDir,
+        RESEARCH_PROJECTS_SIDECARS_DIR: sidecarsDir,
+        RESEARCH_PROJECTS_CONFIG_JSON: configJsonPath,
+        RESEARCH_PROJECTS_PLUGINS_DIR: pluginsDir,
+        RESEARCH_PROJECTS_ROOTS: '',
+        RESEARCH_PROJECTS_OPEN_DRY_RUN: '1',
+        RESEARCH_PROJECTS_SKIP_AGY_MODELS: '1',
+      },
+    });
+
+    try {
+      await client.connect(transport);
+
+      // 1. rp_bootstrap & open_research_projects include progressSummary
+      const bootRes = await client.callTool({ name: 'rp_bootstrap', arguments: {} });
+      const bootProj = bootRes.structuredContent.projects.find((p) => p.id === 'v111-proj');
+      assert.ok(bootProj && bootProj.progressSummary);
+      assert.equal(bootProj.progressSummary.total, 3);
+      assert.equal(bootProj.progressSummary.done, 1);
+      assert.equal(bootProj.progressSummary.inProgress, 1);
+      assert.equal(bootProj.progressSummary.percent, 33);
+      assert.equal(bootProj.progressSummary.currentStepTitle, 'Cox 比例风险主模型');
+
+      const openRes = await client.callTool({ name: 'open_research_projects', arguments: {} });
+      const openProj = openRes.structuredContent.projects.find((p) => p.id === 'v111-proj');
+      assert.equal(openProj.progressSummary.total, 3);
+
+      // 2. rp_get_project_detail returns progress (source: 'conversation') and enriched contextSummary
+      const detailRes = await client.callTool({
+        name: 'rp_get_project_detail',
+        arguments: { projectId: 'v111-proj' },
+      });
+      const detail = detailRes.structuredContent;
+      assert.equal(detail.progress.source, 'conversation');
+      assert.equal(detail.progress.steps.length, 3);
+      assert.equal(detail.progress.templates.length, 3);
+      assert.equal(detail.contextSummary.progressDone, 1);
+      assert.equal(detail.contextSummary.progressTotal, 3);
+      assert.equal(detail.contextSummary.currentStepTitle, 'Cox 比例风险主模型');
+
+      // 3. rp_manage_progress seamless takeover via toggle + add + move + delete + apply_template + sync_from_conversation
+      const step2Id = detail.progress.steps[1].id;
+      const togRes = await client.callTool({
+        name: 'rp_manage_progress',
+        arguments: { projectId: 'v111-proj', action: 'toggle', stepId: step2Id },
+      });
+      assert.equal(togRes.structuredContent.ok, true);
+      assert.equal(togRes.structuredContent.progress.source, 'manual');
+      assert.equal(togRes.structuredContent.progress.stats.done, 2);
+      assert.equal(togRes.structuredContent.progress.stats.currentStepTitle, '敏感性检验与绘图');
+
+      // 4. rp_create_conversation injects progress summary into [项目上下文]
+      const convWithProgress = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: 'v111-proj',
+          prompt: '请开始执行敏感性检验',
+        },
+      });
+      assert.equal(convWithProgress.structuredContent.ok, true);
+      assert.equal(convWithProgress.structuredContent.contextInjected, true);
+      const sentPrompt = mockLs.receivedRequests[0].body.prompt[0].text;
+      assert.ok(sentPrompt.includes('[项目上下文]'));
+      assert.ok(
+        sentPrompt.includes('- 当前推进进度：已完成 2/3 步（当前：敏感性检验与绘图）'),
+        `Expected progress line in prompt, got:\n${sentPrompt}`
+      );
+      assert.equal(convWithProgress.structuredContent.contextSummary.progressDone, 2);
+      assert.equal(convWithProgress.structuredContent.contextSummary.progressTotal, 3);
+
+      // 5. Apply template via rp_manage_progress & verify persistence
+      const tplRes = await client.callTool({
+        name: 'rp_manage_progress',
+        arguments: { projectId: 'v111-proj', action: 'apply_template', templateId: 'grant_proposal' },
+      });
+      assert.equal(tplRes.structuredContent.ok, true);
+      assert.equal(tplRes.structuredContent.progress.steps.length, 7);
+      assert.equal(tplRes.structuredContent.progress.steps[0].title, '梳理申报指南与评分口径');
+
+      // 6. Sync back from conversation, then clear, then verify no progress line when empty
+      const syncRes = await client.callTool({
+        name: 'rp_manage_progress',
+        arguments: { projectId: 'v111-proj', action: 'sync_from_conversation' },
+      });
+      assert.equal(syncRes.structuredContent.ok, true);
+      assert.equal(syncRes.structuredContent.progress.steps.length, 3);
+
+      const clearRes = await client.callTool({
+        name: 'rp_manage_progress',
+        arguments: { projectId: 'v111-proj', action: 'clear' },
+      });
+      assert.equal(clearRes.structuredContent.ok, true);
+      assert.equal(clearRes.structuredContent.progress.source, 'empty');
+      assert.equal(clearRes.structuredContent.progress.steps.length, 0);
+
+      const convAfterClear = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: 'v111-proj',
+          prompt: '清空进度后的对话',
+        },
+      });
+      assert.equal(convAfterClear.structuredContent.ok, true);
+      const sentAfterClear = mockLs.receivedRequests[1].body.prompt[0].text;
+      assert.ok(!sentAfterClear.includes('当前推进进度：'));
     } finally {
       await client.close();
       await bridge.close();

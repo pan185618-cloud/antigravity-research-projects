@@ -50,7 +50,25 @@ function filterAndSortProjects(state) {
   }
 
   const sorted = [...list];
-  if (sortBy === 'name') {
+  if (sortBy === 'manual') {
+    const orderMap = new Map();
+    if (Array.isArray(state.projectOrder)) {
+      state.projectOrder.forEach((id, idx) => {
+        if (typeof id === 'string' && id && !orderMap.has(id)) {
+          orderMap.set(id, idx);
+        }
+      });
+    }
+    sorted.sort((a, b) => {
+      const aHas = orderMap.has(a.id);
+      const bHas = orderMap.has(b.id);
+      if (aHas && bHas) return orderMap.get(a.id) - orderMap.get(b.id);
+      if (aHas) return -1;
+      if (bHas) return 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return (b.updatedTs || 0) - (a.updatedTs || 0);
+    });
+  } else if (sortBy === 'name') {
     sorted.sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return a.name.localeCompare(b.name, 'zh-CN');
@@ -147,9 +165,26 @@ export function renderOverviewGrid(state) {
             const folderTitle = primaryFolder
               ? `${primaryFolder.name}${extraFolders > 0 ? ` +${extraFolders}` : ''}`
               : '未绑定目录';
+            const ps = p.progressSummary && Number(p.progressSummary.total) > 0 ? p.progressSummary : null;
+            const progressPercent = ps
+              ? Math.max(0, Math.min(100, Number.isFinite(Number(ps.percent)) ? Number(ps.percent) : Math.round((Number(ps.done || 0) / Number(ps.total || 1)) * 100)))
+              : 0;
+            const miniProgressHtml = ps
+              ? `<div class="rp-card-progress" title="推进进度：已完成 ${Number(ps.done || 0)}/${Number(ps.total || 0)} 步${ps.currentStepTitle ? ` · 当前：${escapeHtml(ps.currentStepTitle)}` : ''}">
+                  <div class="rp-card-progress-row">
+                    <div class="rp-mini-progress-track" role="progressbar" aria-valuenow="${progressPercent}" aria-valuemin="0" aria-valuemax="100">
+                      <div class="rp-mini-progress-fill" style="width:${progressPercent}%;"></div>
+                    </div>
+                    <span class="rp-mini-progress-count">${Number(ps.done || 0)}/${Number(ps.total || 0)}</span>
+                  </div>
+                  ${ps.currentStepTitle ? `<div class="rp-mini-progress-current">${escapeHtml(ps.currentStepTitle)}</div>` : ''}
+                </div>`
+              : '';
 
             return `<article
-              class="rp-project-card"
+              class="rp-project-card rp-card"
+              draggable="true"
+              data-drag-card="true"
               data-action="select-project"
               data-project-id="${escapeHtml(p.id)}"
               tabindex="0"
@@ -166,20 +201,31 @@ export function renderOverviewGrid(state) {
                       ${p.isAuxiliaryDir ? '<span class="rp-source-tag">辅助目录</span>' : ''}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    class="rp-icon-btn ${p.pinned ? 'pinned' : ''}"
-                    data-action="toggle-pin"
-                    data-project-id="${escapeHtml(p.id)}"
-                    data-stop-prop="true"
-                    title="${p.pinned ? '取消置顶' : '置顶到左侧树'}"
-                    aria-label="${p.pinned ? '取消置顶' : '置顶'}"
-                  >
-                    ${svgIcon('pin', 14)}
-                  </button>
+                  <div class="rp-card-head-actions">
+                    <span
+                      class="rp-card-drag-handle"
+                      data-stop-prop="true"
+                      title="拖动调整卡片顺序"
+                      aria-label="拖动调整卡片顺序"
+                    >
+                      ${svgIcon('grip', 14)}
+                    </span>
+                    <button
+                      type="button"
+                      class="rp-icon-btn ${p.pinned ? 'pinned' : ''}"
+                      data-action="toggle-pin"
+                      data-project-id="${escapeHtml(p.id)}"
+                      data-stop-prop="true"
+                      title="${p.pinned ? '取消置顶' : '置顶到左侧树'}"
+                      aria-label="${p.pinned ? '取消置顶' : '置顶'}"
+                    >
+                      ${svgIcon('pin', 14)}
+                    </button>
+                  </div>
                 </div>
 
                 <p class="rp-card-desc">${escapeHtml(summaryText)}</p>
+                ${miniProgressHtml}
               </div>
 
               <div class="rp-card-footer">
@@ -289,6 +335,7 @@ export function renderOverviewGrid(state) {
           <option value="recent" ${state.overviewSort === 'recent' ? 'selected' : ''}>最近活跃</option>
           <option value="name" ${state.overviewSort === 'name' ? 'selected' : ''}>按名称</option>
           <option value="conversations" ${state.overviewSort === 'conversations' ? 'selected' : ''}>按对话数</option>
+          <option value="manual" ${state.overviewSort === 'manual' ? 'selected' : ''}>自定义排序（拖动）</option>
         </select>
       </div>
 

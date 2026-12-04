@@ -51,7 +51,12 @@ const state = {
   hostContext: {},
   sidebarCollapsed: false,
   mobileSidebarOpen: false,
-  sidebarAllExpanded: true,
+  sidebarAllExpanded: false,
+  pinnedOrder: [],
+  projectOrder: [],
+  expandedProjectIds: [],
+  justDraggedUntil: 0,
+  sidebarConvsByProject: {},
   view: 'overview',
   loadingBootstrap: true,
   syncing: false,
@@ -79,11 +84,19 @@ const state = {
   activeProjectId: null,
   loadingDetail: false,
   activeDetail: null,
-  composer: { prompt: '', model: '', withSidecarPreviewHint: true },
+  composer: {
+    prompt: '',
+    model: '',
+    withSidecarPreviewHint: true,
+    injectProjectContext: true,
+  },
   composerSubmitting: false,
   composerBridgeFallback: null,
+  optimisticConv: null,
+  outputTab: 'deliverables',
   outputFilter: 'all',
   outputViewMode: 'strip',
+  markingOutputPath: null,
   convSearch: '',
   highlightConvId: null,
 
@@ -103,6 +116,11 @@ const state = {
   newFolderPath: '',
   savingFolder: false,
 
+  progressCollapsed: false,
+  addingProgressStep: false,
+  progressNewTitle: '',
+  savingProgress: false,
+
   confirmDeleteProject: false,
   editModalOpen: false,
   editForm: { name: '', stage: 'analysis', description: '', tags: '' },
@@ -120,6 +138,10 @@ let toastSeq = 0;
 let pendingInitialProjectId = null;
 let detailRequestToken = 0;
 let previewRequestToken = 0;
+let draggingPinnedId = null;
+let draggingCardId = null;
+
+const VALID_OVERVIEW_SORTS = new Set(['recent', 'name', 'conversations', 'manual']);
 
 function getRootEl() {
   return document.getElementById('app');
@@ -299,6 +321,18 @@ function upsertProjectInList(rawProject) {
 function applyBootstrapData(data) {
   if (!data || typeof data !== 'object') return;
   state.projects = (data.projects || []).map(normalizeProject).filter(Boolean);
+  if (Array.isArray(data.pinnedOrder)) {
+    state.pinnedOrder = data.pinnedOrder.filter((id) => typeof id === 'string' && id);
+  }
+  if (Array.isArray(data.projectOrder)) {
+    state.projectOrder = data.projectOrder.filter((id) => typeof id === 'string' && id);
+  }
+  if (typeof data.overviewSort === 'string' && VALID_OVERVIEW_SORTS.has(data.overviewSort)) {
+    state.overviewSort = data.overviewSort;
+  }
+  if (Array.isArray(data.expandedProjectIds)) {
+    state.expandedProjectIds = data.expandedProjectIds.filter((id) => typeof id === 'string' && id);
+  }
   if (Array.isArray(data.researchRoots)) {
     state.researchRoots = data.researchRoots;
   }
@@ -344,6 +378,120 @@ function applyBootstrapData(data) {
   }
 }
 
+async function loadSidebarProjectConvs(projectId, { limit = 5, offset = 0, append = false } = {}) {
+  if (!projectId) return;
+  const prev = state.sidebarConvsByProject[projectId] || {
+    items: [],
+    total: 0,
+    hasMore: false,
+    loading: false,
+    loadingMore: false,
+    loaded: false,
+    error: '',
+  };
+  if ((append && prev.loadingMore) || (!append && prev.loading)) return;
+
+  state.sidebarConvsByProject = {
+    ...state.sidebarConvsByProject,
+    [projectId]: {
+      ...prev,
+      loading: !append,
+      loadingMore: append,
+      error: '',
+    },
+  };
+  render();
+
+  const res = await callTool('rp_list_project_convs', {
+    projectId,
+    limit,
+    offset,
+  });
+
+  const current = state.sidebarConvsByProject[projectId] || prev;
+  if (!res.ok || !res.structured) {
+    state.sidebarConvsByProject = {
+      ...state.sidebarConvsByProject,
+      [projectId]: {
+        ...current,
+        loading: false,
+        loadingMore: false,
+        error: res.structured?.error || res.text || '加载对话失败',
+      },
+    };
+    render();
+    return;
+  }
+
+  const incoming = (res.structured.conversations || []).map(normalizeConversation).filter(Boolean);
+  let mergedItems = incoming;
+  if (append && Array.isArray(current.items)) {
+    const seen = new Set(current.items.map((c) => c.id).filter(Boolean));
+    mergedItems = [...current.items];
+    for (const c of incoming) {
+      if (!c.id || !seen.has(c.id)) {
+        if (c.id) seen.add(c.id);
+        mergedItems.push(c);
+      }
+    }
+  }
+
+  const total = Number.isFinite(Number(res.structured.total))
+    ? Number(res.structured.total)
+    : mergedItems.length;
+  const hasMore = typeof res.structured.hasMore === 'boolean'
+    ? res.structured.hasMore
+    : mergedItems.length < total;
+
+  state.sidebarConvsByProject = {
+    ...state.sidebarConvsByProject,
+    [projectId]: {
+      items: mergedItems,
+      total,
+      hasMore,
+      loading: false,
+      loadingMore: false,
+      loaded: true,
+      error: '',
+    },
+  };
+  render();
+}
+
+function ensureExpandedPinnedConvsLoaded() {
+  if (!state.connected) return;
+  const pinnedSet = new Set((state.projects || []).filter((p) => p.pinned).map((p) => p.id));
+  for (const pid of state.expandedProjectIds || []) {
+    if (!pinnedSet.has(pid)) continue;
+    const cache = state.sidebarConvsByProject[pid];
+    if (!cache || (!cache.loaded && !cache.loading)) {
+      loadSidebarProjectConvs(pid, { limit: 5, offset: 0, append: false });
+    }
+  }
+}
+
+async function persistUiState(patch) {
+  const res = await callTool('rp_update_ui_state', patch);
+  if (res.ok && res.structured) {
+    if (Array.isArray(res.structured.pinnedOrder)) {
+      state.pinnedOrder = res.structured.pinnedOrder.filter((id) => typeof id === 'string' && id);
+    }
+    if (Array.isArray(res.structured.expandedProjectIds)) {
+      state.expandedProjectIds = res.structured.expandedProjectIds.filter((id) => typeof id === 'string' && id);
+    }
+    if (Array.isArray(res.structured.projectOrder)) {
+      state.projectOrder = res.structured.projectOrder.filter((id) => typeof id === 'string' && id);
+    }
+    if (
+      typeof res.structured.overviewSort === 'string'
+      && VALID_OVERVIEW_SORTS.has(res.structured.overviewSort)
+    ) {
+      state.overviewSort = res.structured.overviewSort;
+    }
+  }
+  return res;
+}
+
 async function loadBootstrap({ silent = false } = {}) {
   if (!silent) {
     state.syncing = true;
@@ -361,6 +509,7 @@ async function loadBootstrap({ silent = false } = {}) {
   if (res.ok && res.structured) {
     applyBootstrapData(res.structured);
     render();
+    ensureExpandedPinnedConvsLoaded();
     if (pendingInitialProjectId) {
       const targetId = pendingInitialProjectId;
       pendingInitialProjectId = null;
@@ -390,8 +539,98 @@ function resetDetailEditingState() {
   state.addingFolder = false;
   state.newFolderPath = '';
   state.savingFolder = false;
+  state.addingProgressStep = false;
+  state.progressNewTitle = '';
+  state.savingProgress = false;
   state.confirmDeleteProject = false;
   state.composerBridgeFallback = null;
+}
+
+function syncComposerSendButton() {
+  const root = getRootEl();
+  const btn = root?.querySelector('button[data-action="submit-composer"]');
+  if (!btn) return;
+  const hasPrompt = Boolean((state.composer.prompt || '').trim());
+  const canSend = hasPrompt && !state.composerSubmitting;
+  btn.disabled = !canSend;
+  btn.classList.toggle('is-active', canSend);
+  btn.classList.toggle('is-submitting', Boolean(state.composerSubmitting));
+}
+
+function buildProgressSummary(progress) {
+  const stats = progress?.stats;
+  if (!stats || typeof stats !== 'object') return null;
+  return {
+    total: Number(stats.total || 0),
+    done: Number(stats.done || 0),
+    inProgress: Number(stats.inProgress || 0),
+    percent: Number(stats.percent || 0),
+    currentStepTitle: String(stats.currentStepTitle || ''),
+  };
+}
+
+function applyProgressUpdate(projectId, nextProgress) {
+  if (!projectId || !nextProgress || typeof nextProgress !== 'object') return;
+  const summary = buildProgressSummary(nextProgress);
+
+  if (state.activeDetail && state.activeProjectId === projectId) {
+    const nextContextSummary = state.activeDetail.contextSummary
+      ? {
+          ...state.activeDetail.contextSummary,
+          progressDone: summary?.done ?? 0,
+          progressTotal: summary?.total ?? 0,
+          currentStepTitle: summary?.currentStepTitle ?? '',
+        }
+      : null;
+
+    state.activeDetail = {
+      ...state.activeDetail,
+      progress: nextProgress,
+      contextSummary: nextContextSummary,
+      project: state.activeDetail.project
+        ? { ...state.activeDetail.project, progressSummary: summary }
+        : state.activeDetail.project,
+    };
+  }
+
+  const idx = state.projects.findIndex((p) => p.id === projectId);
+  if (idx >= 0) {
+    const nextProjects = [...state.projects];
+    nextProjects[idx] = {
+      ...nextProjects[idx],
+      progressSummary: summary,
+    };
+    state.projects = nextProjects;
+  }
+}
+
+function scrollHighlightedConversation() {
+  const convId = state.highlightConvId;
+  if (!convId) return;
+  const root = getRootEl();
+  if (!root) return;
+  const nodes = root.querySelectorAll('.rp-conv-item[data-conv-id]');
+  for (const node of nodes) {
+    if (node.dataset.convId === convId) {
+      try {
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch {
+        node.scrollIntoView();
+      }
+      break;
+    }
+  }
+}
+
+function buildFallbackOutputsMeta(outputs, allFiles) {
+  const delivCount = outputs.length;
+  const totalFound = allFiles.length;
+  return {
+    totalFound,
+    deliverableCount: delivCount,
+    filteredCount: Math.max(0, totalFound - delivCount),
+    manualCount: outputs.filter((f) => f.isManual).length,
+  };
 }
 
 async function loadProjectDetail(projectId, { preserveUi = false } = {}) {
@@ -402,7 +641,11 @@ async function loadProjectDetail(projectId, { preserveUi = false } = {}) {
     render();
   }
 
-  const res = await callTool('rp_get_project_detail', { projectId, outputLimit: 120 });
+  const res = await callTool('rp_get_project_detail', {
+    projectId,
+    outputLimit: 120,
+    includeAllFiles: true,
+  });
   if (token !== detailRequestToken) return;
 
   state.loadingDetail = false;
@@ -415,6 +658,12 @@ async function loadProjectDetail(projectId, { preserveUi = false } = {}) {
   const raw = res.structured;
   const project = normalizeProject(raw.project);
   const outputs = (raw.outputs || []).map(normalizeOutputFile).filter(Boolean);
+  const allFiles = (Array.isArray(raw.allFiles) ? raw.allFiles : raw.outputs || [])
+    .map(normalizeOutputFile)
+    .filter(Boolean);
+  const outputsMeta = raw.outputsMeta && typeof raw.outputsMeta === 'object'
+    ? raw.outputsMeta
+    : buildFallbackOutputsMeta(outputs, allFiles);
   const conversations = (raw.conversations || []).map(normalizeConversation).filter(Boolean);
 
   if (raw.bridge || raw.bridgeStatus) {
@@ -423,20 +672,32 @@ async function loadProjectDetail(projectId, { preserveUi = false } = {}) {
   if (raw.capabilities) {
     state.capabilities = raw.capabilities;
   }
+  const progress = raw.progress && typeof raw.progress === 'object' ? raw.progress : null;
+  const progressSummary = buildProgressSummary(progress);
+
   if (project) {
-    upsertProjectInList(project);
+    upsertProjectInList(progressSummary ? { ...project, progressSummary } : project);
   }
 
   state.activeDetail = {
-    project,
+    project: project && progressSummary ? { ...project, progressSummary } : project,
     conversations,
     outputs,
+    allFiles,
+    outputsMeta,
+    contextSummary: raw.contextSummary && typeof raw.contextSummary === 'object'
+      ? raw.contextSummary
+      : null,
+    progress,
     instructions: raw.instructions || {},
     memory: raw.memory || { entries: [] },
     automations: Array.isArray(raw.automations) ? raw.automations : [],
   };
 
   render();
+  if (state.highlightConvId) {
+    scrollHighlightedConversation();
+  }
 }
 
 async function selectProject(projectId, options = {}) {
@@ -450,11 +711,18 @@ async function selectProject(projectId, options = {}) {
   if (switching) {
     state.activeDetail = null;
     state.convSearch = '';
+    state.outputTab = 'deliverables';
     state.outputFilter = 'all';
     resetDetailEditingState();
   }
 
   await loadProjectDetail(projectId, { preserveUi: !switching });
+  if (options.highlightConvId) {
+    scrollHighlightedConversation();
+  }
+  if (options.fromSidebarConv) {
+    showToast('info', '已定位该对话，请在左侧原生项目栏打开继续');
+  }
 }
 
 function goOverview() {
@@ -485,11 +753,74 @@ function findOutputFile(filePath) {
   if (!filePath) return null;
   const inOutputs = (state.activeDetail?.outputs || []).find((f) => f.path === filePath);
   if (inOutputs) return inOutputs;
+  const inAllFiles = (state.activeDetail?.allFiles || []).find((f) => f.path === filePath);
+  if (inAllFiles) return inAllFiles;
   for (const conv of state.activeDetail?.conversations || []) {
+    const inDeliv = (conv.deliverables || []).find((f) => f.path === filePath);
+    if (inDeliv) return inDeliv;
     const found = (conv.outputs || []).find((f) => f.path === filePath);
     if (found) return found;
   }
   return { path: filePath, name: basename(filePath) };
+}
+
+async function handleToggleMarkOutput(filePath, currentlyMarked) {
+  if (!filePath || !state.activeProjectId || state.markingOutputPath) return;
+  const action = currentlyMarked ? 'unmark' : 'mark';
+  state.markingOutputPath = filePath;
+  render();
+
+  const res = await callTool('rp_mark_output', {
+    projectId: state.activeProjectId,
+    filePath,
+    action,
+  });
+
+  state.markingOutputPath = null;
+  if (!res.ok || res.structured?.ok === false) {
+    render();
+    showToast('error', res.structured?.error || res.text || '更新核心产出标记失败');
+    return;
+  }
+
+  if (
+    state.activeDetail
+    && res.structured
+    && (Array.isArray(res.structured.outputs) || Array.isArray(res.structured.allFiles))
+  ) {
+    const nextOutputs = Array.isArray(res.structured.outputs)
+      ? res.structured.outputs.map(normalizeOutputFile).filter(Boolean)
+      : state.activeDetail.outputs;
+    const nextAllFiles = Array.isArray(res.structured.allFiles)
+      ? res.structured.allFiles.map(normalizeOutputFile).filter(Boolean)
+      : state.activeDetail.allFiles;
+    const nextMeta = res.structured.outputsMeta && typeof res.structured.outputsMeta === 'object'
+      ? res.structured.outputsMeta
+      : buildFallbackOutputsMeta(nextOutputs, nextAllFiles);
+
+    state.activeDetail = {
+      ...state.activeDetail,
+      outputs: nextOutputs,
+      allFiles: nextAllFiles,
+      outputsMeta: nextMeta,
+    };
+
+    if (state.preview?.open && state.preview.file?.path === filePath) {
+      const updatedFile = findOutputFile(filePath);
+      if (updatedFile) {
+        state.preview = {
+          ...state.preview,
+          file: { ...state.preview.file, ...updatedFile },
+        };
+      }
+    }
+    showToast('success', action === 'mark' ? '已标为核心产出' : '已取消核心产出标记');
+    render();
+    return;
+  }
+
+  showToast('success', action === 'mark' ? '已标为核心产出' : '已取消核心产出标记');
+  await loadProjectDetail(state.activeProjectId, { preserveUi: true });
 }
 
 async function openPreview(filePath) {
@@ -671,8 +1002,148 @@ async function handleTogglePin(projectId) {
     return;
   }
   upsertProjectInList(res.structured.project);
+  if (Array.isArray(res.structured.pinnedOrder)) {
+    state.pinnedOrder = res.structured.pinnedOrder.filter((id) => typeof id === 'string' && id);
+  } else if (nextPinned) {
+    if (!state.pinnedOrder.includes(projectId)) {
+      state.pinnedOrder = [...state.pinnedOrder, projectId];
+    }
+  } else {
+    state.pinnedOrder = state.pinnedOrder.filter((id) => id !== projectId);
+  }
   showToast('success', nextPinned ? '已置顶到左侧项目树' : '已取消置顶');
   render();
+}
+
+async function handleToggleExpandProject(projectId) {
+  if (!projectId) return;
+  const exists = state.expandedProjectIds.includes(projectId);
+  const nextExpanded = exists
+    ? state.expandedProjectIds.filter((id) => id !== projectId)
+    : [...state.expandedProjectIds, projectId];
+  state.expandedProjectIds = nextExpanded;
+  render();
+
+  if (!exists) {
+    const cache = state.sidebarConvsByProject[projectId];
+    if (!cache || (!cache.loaded && !cache.loading)) {
+      loadSidebarProjectConvs(projectId, { limit: 5, offset: 0, append: false });
+    }
+  }
+
+  await persistUiState({ expandedProjectIds: nextExpanded });
+}
+
+async function handleReorderPinned(draggedId, targetId, insertAfter) {
+  if (!draggedId || !targetId || draggedId === targetId) return;
+  const root = getRootEl();
+  const visiblePinnedIds = root
+    ? Array.from(root.querySelectorAll('.rp-tree-project[data-pinned-project-id]'))
+        .map((el) => el.dataset.pinnedProjectId)
+        .filter(Boolean)
+    : [];
+
+  if (!visiblePinnedIds.includes(draggedId) || !visiblePinnedIds.includes(targetId)) {
+    return;
+  }
+
+  const reorderedVisible = visiblePinnedIds.filter((id) => id !== draggedId);
+  const targetIndex = reorderedVisible.indexOf(targetId);
+  const insertIdx = insertAfter ? targetIndex + 1 : targetIndex;
+  reorderedVisible.splice(insertIdx, 0, draggedId);
+
+  const visibleSet = new Set(reorderedVisible);
+  const otherOrder = (state.pinnedOrder || []).filter((id) => !visibleSet.has(id));
+  const nextOrder = [...reorderedVisible, ...otherOrder];
+
+  const prevOrder = state.pinnedOrder;
+  state.pinnedOrder = nextOrder;
+  render();
+
+  const res = await persistUiState({ pinnedOrder: nextOrder });
+  if (!res.ok) {
+    state.pinnedOrder = prevOrder;
+    render();
+    showToast('error', res.structured?.error || res.text || '保存置顶排序失败');
+  }
+}
+
+async function handleReorderProjectCards(draggedId, targetId, insertAfter) {
+  if (!draggedId || !targetId || draggedId === targetId) return;
+  const root = getRootEl();
+  const visibleCardIds = root
+    ? Array.from(root.querySelectorAll('[data-drag-card="true"][data-project-id]'))
+        .map((el) => el.dataset.projectId)
+        .filter(Boolean)
+    : [];
+
+  if (!visibleCardIds.includes(draggedId) || !visibleCardIds.includes(targetId)) {
+    return;
+  }
+
+  const reorderedVisible = visibleCardIds.filter((id) => id !== draggedId);
+  const targetIndex = reorderedVisible.indexOf(targetId);
+  const insertIdx = insertAfter ? targetIndex + 1 : targetIndex;
+  reorderedVisible.splice(insertIdx, 0, draggedId);
+
+  const seen = new Set(reorderedVisible);
+  const tailIds = [];
+  for (const id of state.projectOrder || []) {
+    if (typeof id === 'string' && id && !seen.has(id)) {
+      seen.add(id);
+      tailIds.push(id);
+    }
+  }
+  for (const p of state.projects || []) {
+    if (p?.id && !seen.has(p.id)) {
+      seen.add(p.id);
+      tailIds.push(p.id);
+    }
+  }
+  const nextProjectOrder = [...reorderedVisible, ...tailIds];
+
+  const projectById = new Map((state.projects || []).map((p) => [p.id, p]));
+  const draggedProj = projectById.get(draggedId);
+  const targetProj = projectById.get(targetId);
+  const bothPinned = Boolean(draggedProj?.pinned && targetProj?.pinned);
+
+  let nextPinnedOrder = state.pinnedOrder;
+  if (bothPinned) {
+    const visiblePinnedIds = reorderedVisible.filter((id) => projectById.get(id)?.pinned);
+    const visiblePinnedSet = new Set(visiblePinnedIds);
+    const otherPinned = (state.pinnedOrder || []).filter((id) => !visiblePinnedSet.has(id));
+    nextPinnedOrder = [...visiblePinnedIds, ...otherPinned];
+  }
+
+  const prevProjectOrder = state.projectOrder;
+  const prevOverviewSort = state.overviewSort;
+  const prevPinnedOrder = state.pinnedOrder;
+
+  state.projectOrder = nextProjectOrder;
+  state.overviewSort = 'manual';
+  if (bothPinned) {
+    state.pinnedOrder = nextPinnedOrder;
+  }
+  render();
+
+  const patch = {
+    projectOrder: nextProjectOrder,
+    overviewSort: 'manual',
+  };
+  if (bothPinned) {
+    patch.pinnedOrder = nextPinnedOrder;
+  }
+
+  const res = await persistUiState(patch);
+  if (res.ok) {
+    showToast('success', '已保存自定义排序');
+  } else {
+    state.projectOrder = prevProjectOrder;
+    state.overviewSort = prevOverviewSort;
+    state.pinnedOrder = prevPinnedOrder;
+    render();
+    showToast('error', res.structured?.error || res.text || '保存自定义排序失败');
+  }
 }
 
 async function handleUpdateStage(stage) {
@@ -739,29 +1210,43 @@ async function handleSubmitComposer() {
     return;
   }
 
+  const targetProjectId = state.activeProjectId;
   state.composerSubmitting = true;
+  state.optimisticConv = {
+    projectId: targetProjectId,
+    prompt,
+    createdAt: Date.now(),
+  };
   render();
 
   const res = await callTool('rp_create_conversation', {
-    projectId: state.activeProjectId,
+    projectId: targetProjectId,
     prompt,
     model: state.composer.model ?? '',
     withSidecarPreviewHint: state.composer.withSidecarPreviewHint !== false,
+    injectProjectContext: state.composer.injectProjectContext !== false,
   });
 
   state.composerSubmitting = false;
+  state.optimisticConv = null;
+
   if (res.ok) {
     state.composer = {
       ...state.composer,
       prompt: '',
     };
     state.composerBridgeFallback = null;
-    showToast('success', res.text || '已创建项目对话');
+    const hintMsg = res.structured?.openHint || res.text || '已创建项目对话，请在左侧原生项目栏打开继续';
+    showToast('success', hintMsg);
     render();
-    await Promise.all([
-      loadProjectDetail(state.activeProjectId, { preserveUi: true }),
+    const tasks = [
+      loadProjectDetail(targetProjectId, { preserveUi: true }),
       loadBootstrap({ silent: true }),
-    ]);
+    ];
+    if (state.expandedProjectIds.includes(targetProjectId)) {
+      tasks.push(loadSidebarProjectConvs(targetProjectId, { limit: 5, offset: 0, append: false }));
+    }
+    await Promise.all(tasks);
     return;
   }
 
@@ -787,12 +1272,13 @@ async function handleDiscussPreviewFile() {
     focusFilePath: file.path,
     model: state.composer.model ?? '',
     withSidecarPreviewHint: true,
+    injectProjectContext: state.composer.injectProjectContext !== false,
   });
 
   state.preview.creatingConv = false;
   if (res.ok) {
     state.preview.bridgeFallback = null;
-    showToast('success', res.text || '已创建聚焦该文档的新对话');
+    showToast('success', res.structured?.openHint || res.text || '已创建聚焦该文档的新对话');
     render();
     await loadProjectDetail(state.activeProjectId, { preserveUi: true });
     return;
@@ -840,6 +1326,48 @@ async function handleSendPreviewToChat() {
   render();
 }
 
+async function handleManageProgress(params, { successToast = '', clearAddInput = false } = {}) {
+  if (state.savingProgress || !state.activeProjectId) return;
+  const projectId = state.activeProjectId;
+  state.savingProgress = true;
+  render();
+
+  const res = await callTool('rp_manage_progress', {
+    projectId,
+    ...params,
+  });
+
+  state.savingProgress = false;
+  if (!res.ok || res.structured?.ok === false || !res.structured?.progress) {
+    render();
+    showToast('error', res.structured?.error || res.text || '更新推进进度失败');
+    return;
+  }
+
+  applyProgressUpdate(projectId, res.structured.progress);
+  if (clearAddInput) {
+    state.addingProgressStep = false;
+    state.progressNewTitle = '';
+  }
+  if (successToast) {
+    showToast('success', successToast);
+  }
+  render();
+}
+
+async function handleAddProgressStep() {
+  if (state.savingProgress || !state.activeProjectId) return;
+  const title = (state.progressNewTitle || '').trim();
+  if (!title) {
+    showToast('error', '请输入推进步骤标题');
+    return;
+  }
+  await handleManageProgress(
+    { action: 'add', title },
+    { successToast: '已添加推进步骤', clearAddInput: true }
+  );
+}
+
 async function handleSaveInstructions() {
   if (state.savingInstructions || !state.activeProjectId) return;
   state.savingInstructions = true;
@@ -858,9 +1386,18 @@ async function handleSaveInstructions() {
   }
 
   if (state.activeDetail) {
+    const nextInstructions = res.structured.instructions;
+    const trimmedLen = (nextInstructions?.content || '').trim().length;
     state.activeDetail = {
       ...state.activeDetail,
-      instructions: res.structured.instructions,
+      instructions: nextInstructions,
+      contextSummary: state.activeDetail.contextSummary
+        ? {
+            ...state.activeDetail.contextSummary,
+            hasInstructions: trimmedLen > 0,
+            instructionsChars: trimmedLen,
+          }
+        : null,
     };
   }
   state.editingInstructions = false;
@@ -895,7 +1432,17 @@ async function handleAddMemory() {
   }
 
   if (state.activeDetail) {
-    state.activeDetail = { ...state.activeDetail, memory: res.structured.memory };
+    const nextMem = res.structured.memory;
+    state.activeDetail = {
+      ...state.activeDetail,
+      memory: nextMem,
+      contextSummary: state.activeDetail.contextSummary
+        ? {
+            ...state.activeDetail.contextSummary,
+            memoryCount: Array.isArray(nextMem?.entries) ? nextMem.entries.length : 0,
+          }
+        : null,
+    };
   }
   state.addingMemory = false;
   state.memoryNewTag = '';
@@ -916,7 +1463,17 @@ async function handleDeleteMemory(entryId) {
     return;
   }
   if (state.activeDetail) {
-    state.activeDetail = { ...state.activeDetail, memory: res.structured.memory };
+    const nextMem = res.structured.memory;
+    state.activeDetail = {
+      ...state.activeDetail,
+      memory: nextMem,
+      contextSummary: state.activeDetail.contextSummary
+        ? {
+            ...state.activeDetail.contextSummary,
+            memoryCount: Array.isArray(nextMem?.entries) ? nextMem.entries.length : 0,
+          }
+        : null,
+    };
   }
   state.confirmDeleteMemoryId = null;
   showToast('success', '已删除该条记忆');
@@ -942,7 +1499,17 @@ async function handleSaveMemoryRaw() {
   }
 
   if (state.activeDetail) {
-    state.activeDetail = { ...state.activeDetail, memory: res.structured.memory };
+    const nextMem = res.structured.memory;
+    state.activeDetail = {
+      ...state.activeDetail,
+      memory: nextMem,
+      contextSummary: state.activeDetail.contextSummary
+        ? {
+            ...state.activeDetail.contextSummary,
+            memoryCount: Array.isArray(nextMem?.entries) ? nextMem.entries.length : 0,
+          }
+        : null,
+    };
   }
   state.memoryRawMode = false;
   showToast('success', '已保存 research-memory.md');
@@ -1124,10 +1691,28 @@ async function handleAction(el) {
       goOverview();
       return;
     case 'select-project':
+      if (state.justDraggedUntil && Date.now() < state.justDraggedUntil) {
+        return;
+      }
       await selectProject(el.dataset.projectId);
       return;
     case 'open-project-conv':
-      await selectProject(el.dataset.projectId, { highlightConvId: el.dataset.convId || null });
+      await selectProject(el.dataset.projectId, {
+        highlightConvId: el.dataset.convId || null,
+        fromSidebarConv: true,
+      });
+      return;
+    case 'toggle-expand-project':
+      await handleToggleExpandProject(el.dataset.projectId);
+      return;
+    case 'load-more-project-convs': {
+      const pid = el.dataset.projectId;
+      const offset = state.sidebarConvsByProject[pid]?.items?.length || 0;
+      await loadSidebarProjectConvs(pid, { limit: 5, offset, append: true });
+      return;
+    }
+    case 'reload-project-convs':
+      await loadSidebarProjectConvs(el.dataset.projectId, { limit: 5, offset: 0, append: false });
       return;
     case 'toggle-sidebar-all':
       state.sidebarAllExpanded = !state.sidebarAllExpanded;
@@ -1231,6 +1816,14 @@ async function handleAction(el) {
     case 'copy-bridge-prompt':
       await copyWithFallback(state.composerBridgeFallback?.composedPrompt || '', '已复制完整提示词');
       return;
+    case 'set-output-tab':
+      state.outputTab = el.dataset.tab === 'all' ? 'all' : 'deliverables';
+      state.outputFilter = 'all';
+      render();
+      return;
+    case 'toggle-mark-output':
+      await handleToggleMarkOutput(el.dataset.filePath, el.dataset.marked === 'true');
+      return;
     case 'set-output-filter':
       state.outputFilter = el.dataset.filter || 'all';
       render();
@@ -1239,6 +1832,16 @@ async function handleAction(el) {
       state.outputViewMode = el.dataset.mode === 'grid' ? 'grid' : 'strip';
       render();
       return;
+    case 'focus-provenance-conv': {
+      const cid = el.dataset.convId || null;
+      if (!cid) return;
+      closePreview();
+      state.highlightConvId = cid;
+      render();
+      scrollHighlightedConversation();
+      showToast('info', '已定位来源对话，请在左侧原生项目栏打开继续');
+      return;
+    }
     case 'open-preview':
       await openPreview(el.dataset.filePath);
       return;
@@ -1256,6 +1859,56 @@ async function handleAction(el) {
       return;
     case 'reveal-folder':
       await openLocalFile(el.dataset.folderPath, true);
+      return;
+    case 'toggle-progress-collapse':
+      state.progressCollapsed = !state.progressCollapsed;
+      render();
+      return;
+    case 'start-add-progress':
+      state.progressCollapsed = false;
+      state.addingProgressStep = true;
+      render();
+      getRootEl()?.querySelector('[data-input="progress-new-title"]')?.focus();
+      return;
+    case 'cancel-add-progress':
+      state.addingProgressStep = false;
+      state.progressNewTitle = '';
+      render();
+      return;
+    case 'submit-add-progress':
+      await handleAddProgressStep();
+      return;
+    case 'toggle-progress-step':
+      if (!el.dataset.stepId) return;
+      await handleManageProgress({ action: 'toggle', stepId: el.dataset.stepId });
+      return;
+    case 'move-progress-step':
+      if (!el.dataset.stepId || !el.dataset.direction) return;
+      await handleManageProgress({
+        action: 'move',
+        stepId: el.dataset.stepId,
+        direction: el.dataset.direction,
+      });
+      return;
+    case 'delete-progress-step':
+      if (!el.dataset.stepId) return;
+      await handleManageProgress(
+        { action: 'delete', stepId: el.dataset.stepId },
+        { successToast: '已删除推进步骤' }
+      );
+      return;
+    case 'apply-progress-template':
+      if (!el.dataset.templateId) return;
+      await handleManageProgress(
+        { action: 'apply_template', templateId: el.dataset.templateId },
+        { successToast: '已套用科研进度模板' }
+      );
+      return;
+    case 'sync-progress-conv':
+      await handleManageProgress(
+        { action: 'sync_from_conversation' },
+        { successToast: '已同步最近对话的推进进度' }
+      );
       return;
     case 'start-edit-instructions':
       state.editingInstructions = true;
@@ -1378,6 +2031,10 @@ function handleInputEvent(target) {
         return;
       case 'composer-prompt':
         state.composer.prompt = val;
+        syncComposerSendButton();
+        return;
+      case 'progress-new-title':
+        state.progressNewTitle = val;
         return;
       case 'instructions-draft':
         state.instructionsDraft = val;
@@ -1424,16 +2081,27 @@ async function handleChangeEvent(target) {
   const changeKey = target?.dataset?.change;
   if (changeKey) {
     switch (changeKey) {
-      case 'set-overview-sort':
-        state.overviewSort = target.value || 'recent';
+      case 'set-overview-sort': {
+        const nextSort = VALID_OVERVIEW_SORTS.has(target.value) ? target.value : 'recent';
+        state.overviewSort = nextSort;
         render();
+        const res = await persistUiState({ overviewSort: nextSort });
+        if (!res.ok) {
+          showToast('error', res.structured?.error || res.text || '保存排序方式失败');
+        }
         return;
+      }
       case 'composer-model':
         state.composerModelTouched = true;
         state.composer.model = target.value ?? '';
+        render();
         return;
       case 'composer-sidecar-hint':
         state.composer.withSidecarPreviewHint = Boolean(target.checked);
+        return;
+      case 'composer-inject-context':
+        state.composer.injectProjectContext = Boolean(target.checked);
+        render();
         return;
       case 'update-project-stage':
         await handleUpdateStage(target.value);
@@ -1471,6 +2139,14 @@ function bindEvents() {
 
     const actionEl = target.closest('[data-action]');
     if (!actionEl) return;
+
+    if (
+      actionEl.dataset.action === 'select-project'
+      && state.justDraggedUntil
+      && Date.now() < state.justDraggedUntil
+    ) {
+      return;
+    }
 
     if (actionEl.dataset.action === 'toggle-include-hidden' && target.tagName === 'INPUT') {
       return;
@@ -1518,7 +2194,41 @@ function bindEvents() {
   root.addEventListener('keydown', (e) => {
     const target = e.target;
     if (!(target instanceof Element)) return;
-    if (e.key === 'Enter' && target.dataset?.input === 'new-root-path') {
+    if (target.dataset?.input === 'composer-prompt') {
+      if (
+        e.key === 'Enter'
+        && !e.shiftKey
+        && !e.ctrlKey
+        && !e.metaKey
+        && !e.altKey
+        && !e.isComposing
+        && e.keyCode !== 229
+      ) {
+        e.preventDefault();
+        handleSubmitComposer();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        handleSubmitComposer();
+        return;
+      }
+    }
+    if (target.dataset?.input === 'progress-new-title') {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        handleAddProgressStep();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        state.addingProgressStep = false;
+        state.progressNewTitle = '';
+        render();
+        return;
+      }
+    }
+    if (e.key === 'Enter' && target.dataset?.input === 'new-root-path' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       handleAddResearchRoot();
       return;
@@ -1530,6 +2240,194 @@ function bindEvents() {
         handleAction(target);
       }
     }
+  });
+
+  function clearPinnedDragClasses() {
+    root.querySelectorAll('.rp-tree-project.is-dragging, .rp-tree-project.drag-over-before, .rp-tree-project.drag-over-after')
+      .forEach((node) => {
+        node.classList.remove('is-dragging', 'drag-over-before', 'drag-over-after');
+      });
+  }
+
+  function clearCardDragClasses() {
+    root.querySelectorAll('[data-drag-card="true"].is-dragging, [data-drag-card="true"].drag-over-before, [data-drag-card="true"].drag-over-after')
+      .forEach((node) => {
+        node.classList.remove('is-dragging', 'drag-over-before', 'drag-over-after');
+      });
+  }
+
+  root.addEventListener('dragstart', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    const pinnedItem = target.closest('.rp-tree-project[data-pinned-project-id]');
+    if (pinnedItem) {
+      const pid = pinnedItem.dataset.pinnedProjectId;
+      if (!pid) return;
+      draggingCardId = null;
+      draggingPinnedId = pid;
+      pinnedItem.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        try {
+          e.dataTransfer.setData('text/plain', pid);
+        } catch {
+          // ignore sandboxed dataTransfer errors
+        }
+      }
+      return;
+    }
+
+    const card = target.closest('[data-drag-card="true"]');
+    if (card) {
+      const cid = card.dataset.projectId;
+      if (!cid) return;
+      draggingPinnedId = null;
+      draggingCardId = cid;
+      card.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        try {
+          e.dataTransfer.setData('text/plain', cid);
+        } catch {
+          // ignore sandboxed dataTransfer errors
+        }
+      }
+    }
+  });
+
+  root.addEventListener('dragover', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    if (draggingPinnedId) {
+      const item = target.closest('.rp-tree-project[data-pinned-project-id]');
+      if (!item) return;
+      const targetId = item.dataset.pinnedProjectId;
+      if (!targetId || targetId === draggingPinnedId) {
+        root.querySelectorAll('.rp-tree-project.drag-over-before, .rp-tree-project.drag-over-after')
+          .forEach((node) => node.classList.remove('drag-over-before', 'drag-over-after'));
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'move';
+      }
+      const rect = item.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      root.querySelectorAll('.rp-tree-project.drag-over-before, .rp-tree-project.drag-over-after')
+        .forEach((node) => {
+          if (node !== item) {
+            node.classList.remove('drag-over-before', 'drag-over-after');
+          }
+        });
+      item.classList.toggle('drag-over-before', !after);
+      item.classList.toggle('drag-over-after', after);
+      return;
+    }
+
+    if (draggingCardId) {
+      const card = target.closest('[data-drag-card="true"]');
+      if (!card) return;
+      const targetId = card.dataset.projectId;
+      if (!targetId || targetId === draggingCardId) {
+        root.querySelectorAll('[data-drag-card="true"].drag-over-before, [data-drag-card="true"].drag-over-after')
+          .forEach((node) => node.classList.remove('drag-over-before', 'drag-over-after'));
+        return;
+      }
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'move';
+      }
+      const rect = card.getBoundingClientRect();
+      const parentRect = card.parentElement?.getBoundingClientRect();
+      const isMultiCol = Boolean(parentRect && parentRect.width > rect.width * 1.4);
+      const after = isMultiCol
+        ? (e.clientX - rect.left) > rect.width / 2
+        : (e.clientY - rect.top) > rect.height / 2;
+      root.querySelectorAll('[data-drag-card="true"].drag-over-before, [data-drag-card="true"].drag-over-after')
+        .forEach((node) => {
+          if (node !== card) {
+            node.classList.remove('drag-over-before', 'drag-over-after');
+          }
+        });
+      card.classList.toggle('drag-over-before', !after);
+      card.classList.toggle('drag-over-after', after);
+    }
+  });
+
+  root.addEventListener('dragleave', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    if (draggingPinnedId) {
+      const item = target.closest('.rp-tree-project[data-pinned-project-id]');
+      if (!item) return;
+      const related = e.relatedTarget;
+      if (related instanceof Node && item.contains(related)) return;
+      item.classList.remove('drag-over-before', 'drag-over-after');
+      return;
+    }
+
+    if (draggingCardId) {
+      const card = target.closest('[data-drag-card="true"]');
+      if (!card) return;
+      const related = e.relatedTarget;
+      if (related instanceof Node && card.contains(related)) return;
+      card.classList.remove('drag-over-before', 'drag-over-after');
+    }
+  });
+
+  root.addEventListener('drop', (e) => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+
+    if (draggingPinnedId) {
+      const item = target.closest('.rp-tree-project[data-pinned-project-id]');
+      const draggedId = draggingPinnedId;
+      draggingPinnedId = null;
+      state.justDraggedUntil = Date.now() + 250;
+      if (!item) {
+        clearPinnedDragClasses();
+        return;
+      }
+      e.preventDefault();
+      const targetId = item.dataset.pinnedProjectId;
+      const insertAfter = item.classList.contains('drag-over-after');
+      clearPinnedDragClasses();
+      if (targetId && targetId !== draggedId) {
+        handleReorderPinned(draggedId, targetId, insertAfter);
+      }
+      return;
+    }
+
+    if (draggingCardId) {
+      const card = target.closest('[data-drag-card="true"]');
+      const draggedId = draggingCardId;
+      draggingCardId = null;
+      state.justDraggedUntil = Date.now() + 250;
+      if (!card) {
+        clearCardDragClasses();
+        return;
+      }
+      e.preventDefault();
+      const targetId = card.dataset.projectId;
+      const insertAfter = card.classList.contains('drag-over-after');
+      clearCardDragClasses();
+      if (targetId && targetId !== draggedId) {
+        handleReorderProjectCards(draggedId, targetId, insertAfter);
+      }
+    }
+  });
+
+  root.addEventListener('dragend', () => {
+    if (draggingPinnedId || draggingCardId) {
+      state.justDraggedUntil = Date.now() + 250;
+    }
+    draggingPinnedId = null;
+    draggingCardId = null;
+    clearPinnedDragClasses();
+    clearCardDragClasses();
   });
 
   document.addEventListener('keydown', (e) => {
@@ -1551,6 +2449,10 @@ function bindEvents() {
     } else if (state.mobileSidebarOpen) {
       state.mobileSidebarOpen = false;
       render();
+    } else if (state.addingProgressStep) {
+      state.addingProgressStep = false;
+      state.progressNewTitle = '';
+      render();
     }
   });
 }
@@ -1560,7 +2462,7 @@ async function init() {
   bindEvents();
 
   const app = new App(
-    { name: 'antigravity-research-projects', version: '1.0.0' },
+    { name: 'antigravity-research-projects', version: '1.1.0' },
     {}
   );
   appInstance = app;
@@ -1588,6 +2490,7 @@ async function init() {
     if (Array.isArray(data.projects)) {
       applyBootstrapData(data);
       render();
+      ensureExpandedPinnedConvsLoaded();
       if (pendingInitialProjectId && state.connected) {
         const targetId = pendingInitialProjectId;
         pendingInitialProjectId = null;
