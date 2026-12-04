@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-research-projects",
+  "displayName": "科研项目",
+  "description": "面向科研与知识工作者的全宽项目管理工作台：自动导入原生 Antigravity Projects，聚合多目录产出文档、历史对话、项目指令与记忆，并与 Sidecar Studio 文档预览深度联动。",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开科研项目工作台查看我所有的课题项目与近期文档产物",
+    "为当前科研项目整理一份 AGENTS.md 项目指令与研究背景说明",
+    "汇总当前项目最近产出的 Word、Excel、PPT 与 PDF 文件并在 Sidecar Studio 中预览"
+  ]
+}

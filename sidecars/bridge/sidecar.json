@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["bridge.mjs"],
+  "restart_policy": "always",
+  "display_name": "科研项目对话桥接",
+  "description": "轻量后台桥接服务，为科研项目全宽工作台提供在指定原生项目中新建与管理对话的能力（仅监听本机回环地址）。"
+}
