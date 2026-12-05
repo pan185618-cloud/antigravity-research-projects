@@ -14,7 +14,7 @@ import {
   getDefaultBrainDir,
   loadConversationsByProject,
 } from './lib/conversations.mjs';
-import { loadNativeProjects } from './lib/native-projects.mjs';
+import { ensureNativeProjectForFolder, loadNativeProjects } from './lib/native-projects.mjs';
 import { listAvailableModels } from './lib/models.mjs';
 import {
   markOutputManual,
@@ -33,9 +33,11 @@ import {
   createCustomProject,
   DEFAULT_OVERVIEW_SORT,
   deleteCustomProject,
+  getConversationLinks,
   getEffectiveResearchRoots,
   getPreferredModel,
   getUiState,
+  linkConversationToProject,
   mergeProjects,
   readProjectStore,
   removeExtraFolder,
@@ -160,6 +162,7 @@ function loadMergedProjectSnapshot(cfg) {
   const nativeProjects = loadNativeProjects(cfg);
   const store = readProjectStore(cfg);
   const uiState = getUiState(store);
+  const conversationLinks = getConversationLinks(store);
   const researchRoots = getEffectiveResearchRoots(store);
   const researchDirProjects = scanResearchRootProjects(researchRoots);
   const merged = mergeProjects(nativeProjects, store, { researchDirProjects });
@@ -168,7 +171,7 @@ function loadMergedProjectSnapshot(cfg) {
   const automations = loadAutomations(cfg);
 
   const enriched = visibleMerged.map((project) => {
-    const convs = getConversationsForProject(project, convData);
+    const convs = getConversationsForProject(project, convData, { conversationLinks });
     const matchedAutomations = matchAutomationsForProject(project, automations);
     const latestConv = convs[0] || null;
     const convMs = latestConv?.lastModifiedTime ? Date.parse(latestConv.lastModifiedTime) : NaN;
@@ -194,11 +197,14 @@ function loadMergedProjectSnapshot(cfg) {
 
     const recentConversations = convs.slice(0, 4).map((c) => ({
       id: c.id,
+      projectId: c.projectId,
       title: c.title,
       summary: c.preview,
       stepCount: c.stepCount,
       lastModifiedTime: c.lastModifiedTime,
       updatedAt: c.lastModifiedTime,
+      status: c.status,
+      notFullyIdle: c.notFullyIdle,
       outputCount: c.outputCount,
     }));
 
@@ -248,6 +254,7 @@ function loadMergedProjectSnapshot(cfg) {
     expandedProjectIds: uiState.expandedProjectIds,
     projectOrder: uiState.projectOrder,
     overviewSort: uiState.overviewSort,
+    conversationLinks,
     convData,
     automations,
   };
@@ -435,6 +442,7 @@ function buildProjectDetailPayload(
     brainDir: cfg.brainDir,
     allowedRoots: folderRoots,
     outputsIndex,
+    conversationLinks: snapshot.conversationLinks,
     maxItems: 6,
   }).map(formatConversationForClient);
 
@@ -912,7 +920,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         if (!project) {
           return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
         }
-        const conversations = getConversationsForProject(project, snapshot.convData);
+        const conversations = getConversationsForProject(project, snapshot.convData, {
+          conversationLinks: snapshot.conversationLinks,
+        });
         const allowedRoots = getAllowedRootsForProject(project, conversations, cfg);
         const verifiedPath = assertPathInProject(targetPath, allowedRoots);
         const preview = await generateFilePreview(verifiedPath, {
@@ -972,7 +982,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         if (!project) {
           return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
         }
-        const conversations = getConversationsForProject(project, snapshot.convData);
+        const conversations = getConversationsForProject(project, snapshot.convData, {
+          conversationLinks: snapshot.conversationLinks,
+        });
         const allowedRoots = getAllowedRootsForProject(project, conversations, cfg);
         const verifiedPath = assertPathInProject(targetPath, allowedRoots);
         const opened = openLocalPath(verifiedPath, {
@@ -1015,6 +1027,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
         focusFile: z.string().optional(),
         withSidecarPreviewHint: z.boolean().optional(),
         injectProjectContext: z.boolean().optional(),
+        autoRegisterNativeProject: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -1028,6 +1041,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
       focusFile,
       withSidecarPreviewHint,
       injectProjectContext,
+      autoRegisterNativeProject,
     }) => {
       try {
         const snapshot = loadMergedProjectSnapshot(cfg);
@@ -1042,7 +1056,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         const rawFocus = (focusFilePath || focusFile || '').trim();
 
         const projectConversations = project
-          ? getConversationsForProject(project, snapshot.convData)
+          ? getConversationsForProject(project, snapshot.convData, {
+              conversationLinks: snapshot.conversationLinks,
+            })
           : [];
 
         if (rawFocus) {
@@ -1066,6 +1082,8 @@ export function createResearchProjectsServer(configOverrides = {}) {
         }
 
         let targetNativeProjectId = null;
+        let nativeProjectRegistered = false;
+        let nativeProjectPendingReload = false;
         if (project) {
           if (project.source === 'native') {
             targetNativeProjectId = project.id;
@@ -1074,6 +1092,23 @@ export function createResearchProjectsServer(configOverrides = {}) {
               project.primaryNativeProjectId ||
               (Array.isArray(project.linkedNativeProjectIds) && project.linkedNativeProjectIds[0]) ||
               null;
+          }
+
+          if (!targetNativeProjectId && project.primaryFolder && autoRegisterNativeProject !== false) {
+            try {
+              const ensured = ensureNativeProjectForFolder({
+                name: project.name,
+                folderPath: project.primaryFolder,
+                projectsDir: cfg.projectsDir,
+              });
+              if (ensured?.project?.id) {
+                targetNativeProjectId = ensured.project.id;
+                nativeProjectRegistered = Boolean(ensured.created);
+              }
+            } catch (regErr) {
+              // 仅降级不阻断对话创建
+              console.error('[rp_create_conversation] autoRegisterNativeProject warning:', regErr);
+            }
           }
         }
 
@@ -1139,12 +1174,55 @@ export function createResearchProjectsServer(configOverrides = {}) {
           bridgePayload.projectId = targetNativeProjectId;
         }
 
-        const result = await createConversationViaBridge(bridgePayload, cfg);
-        const openHint = result.ok
-          ? '已创建新对话，如主窗口未自动切换请在左侧原生项目栏点开'
-          : 'Sidecar 桥接未就绪，请复制下方提示词并在左侧原生项目栏新建对话';
+        let result = await createConversationViaBridge(bridgePayload, cfg);
+        if (!result.ok && nativeProjectRegistered && bridgePayload.projectId) {
+          const retryPayload = { ...bridgePayload };
+          delete retryPayload.projectId;
+          const retryResult = await createConversationViaBridge(retryPayload, cfg);
+          if (retryResult.ok) {
+            result = retryResult;
+            nativeProjectPendingReload = true;
+          }
+        }
+        if (
+          result.ok &&
+          targetNativeProjectId &&
+          !nativeProjectPendingReload &&
+          result.conversation?.projectId &&
+          result.conversation.projectId !== targetNativeProjectId
+        ) {
+          nativeProjectPendingReload = true;
+        }
+
+        if (result.ok && result.conversation?.id && project) {
+          try {
+            linkConversationToProject(cfg, result.conversation.id, project.id, {
+              title: result.conversation.title || cleanTitle || '',
+            });
+          } catch (linkErr) {
+            console.error('[rp_create_conversation] linkConversationToProject warning:', linkErr);
+          }
+        }
+
+        let openHint;
+        if (!result.ok) {
+          openHint = 'Sidecar 桥接未就绪，请复制下方提示词并在左侧原生项目栏新建对话';
+        } else if (nativeProjectPendingReload && project) {
+          openHint = `已为「${project.name}」登记原生项目（刷新或重启 Antigravity 后将显示在左侧项目栏）；本次对话暂建在左侧栏底部 Conversations，工作台内已自动关联`;
+        } else if (targetNativeProjectId && nativeProjectRegistered && project) {
+          openHint = `已自动将该课题登记为原生项目「${project.name}」并创建对话，请在左侧原生项目栏展开「${project.name}」查看`;
+        } else if (targetNativeProjectId && project) {
+          openHint = `已创建项目对话，请在左侧原生项目栏展开「${project.name}」查看`;
+        } else {
+          openHint = '已创建对话（位于左侧栏底部 Conversations，工作台内已自动归入本项目）';
+        }
+
         const out = {
           ...result,
+          conversationId: result.conversation?.id || null,
+          nativeProjectId: targetNativeProjectId || null,
+          nativeProjectRegistered,
+          nativeProjectPendingReload,
           focusFilePath: verifiedFocusPath,
           focusSidecarLink,
           sidecarMarkdownLink: focusSidecarLink,
@@ -1274,7 +1352,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         if (!project) {
           return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
         }
-        const rawConversations = getConversationsForProject(project, snapshot.convData);
+        const rawConversations = getConversationsForProject(project, snapshot.convData, {
+          conversationLinks: snapshot.conversationLinks,
+        });
         const allowedRoots = getAllowedRootsForProject(project, rawConversations, cfg);
         const verifiedPath = assertPathInProject(targetPath, allowedRoots);
 
@@ -1297,6 +1377,7 @@ export function createResearchProjectsServer(configOverrides = {}) {
           brainDir: cfg.brainDir,
           allowedRoots: folderRoots,
           outputsIndex,
+          conversationLinks: snapshot.conversationLinks,
           maxItems: 6,
         }).map(formatConversationForClient);
 
@@ -1358,7 +1439,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
         const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0;
 
-        const allConvs = getConversationsForProject(project, snapshot.convData);
+        const allConvs = getConversationsForProject(project, snapshot.convData, {
+          conversationLinks: snapshot.conversationLinks,
+        });
         const total = allConvs.length;
         const pageSlice = allConvs.slice(safeOffset, safeOffset + safeLimit);
         const outputsIndex = readOutputsIndex(cfg.dataDir, project.id);
@@ -1470,7 +1553,9 @@ export function createResearchProjectsServer(configOverrides = {}) {
         if (!project) {
           return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
         }
-        const conversations = getConversationsForProject(project, snapshot.convData);
+        const conversations = getConversationsForProject(project, snapshot.convData, {
+          conversationLinks: snapshot.conversationLinks,
+        });
         const progress = updateProjectProgress(
           {
             primaryFolder: project.primaryFolder,
@@ -1492,6 +1577,143 @@ export function createResearchProjectsServer(configOverrides = {}) {
         return toolErrorResult(
           err instanceof Error ? err.message : String(err),
           err?.code || 'MANAGE_PROGRESS_ERROR'
+        );
+      }
+    }
+  );
+
+  // 18. rp_bind_native_project
+  server.registerTool(
+    'rp_bind_native_project',
+    {
+      title: '将科研课题登记为 Antigravity 原生项目',
+      description: '将尚未在 Antigravity 原生左侧栏建组的科研课题主目录安全登记为标准原生项目 JSON，并按需创建零消耗空闲占位对话以在左侧栏立即显示项目分组。',
+      inputSchema: {
+        projectId: z.string().min(1),
+        initEmptyConversation: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ projectId, initEmptyConversation }) => {
+      try {
+        const snapshot = loadMergedProjectSnapshot(cfg);
+        const project = findProjectInSnapshot(snapshot, projectId);
+        if (!project) {
+          return toolErrorResult(`未找到项目：${projectId}`, 'NOT_FOUND');
+        }
+
+        let created = false;
+        let alreadyLinked = true;
+        let filePath = null;
+        let ensuredProjectId = null;
+
+        if (project.source === 'native') {
+          ensuredProjectId = project.id;
+        } else {
+          if (!project.primaryFolder || !existsSync(project.primaryFolder)) {
+            return toolErrorResult('该项目尚未绑定存在的本地目录，无法登记为原生项目。', 'EINVAL');
+          }
+          const ensured = ensureNativeProjectForFolder({
+            name: project.name,
+            folderPath: project.primaryFolder,
+            projectsDir: cfg.projectsDir,
+          });
+          created = Boolean(ensured.created);
+          alreadyLinked = !created;
+          filePath = ensured.filePath || null;
+          ensuredProjectId = ensured?.project?.id || null;
+        }
+
+        const afterSnapshot = loadMergedProjectSnapshot(cfg);
+        const updatedProject = findProjectInSnapshot(afterSnapshot, project.id) || project;
+        const nativeProjectId =
+          ensuredProjectId || updatedProject.primaryNativeProjectId || null;
+
+        const nativeConvs = nativeProjectId
+          ? afterSnapshot.convData.byProject.get(nativeProjectId) || []
+          : [];
+        const hasExistingSeedLink = Object.values(afterSnapshot.conversationLinks || {}).some(
+          (link) =>
+            link &&
+            typeof link === 'object' &&
+            link.projectId === updatedProject.id &&
+            link.isSeed === true
+        );
+
+        let sidebarInitialized = false;
+        let sidebarPendingReload = false;
+        let seedConversation = null;
+        let seedError = null;
+
+        if (
+          initEmptyConversation !== false &&
+          nativeProjectId &&
+          nativeConvs.length === 0 &&
+          !hasExistingSeedLink
+        ) {
+          const seedTitle = `${updatedProject.name} · 课题会话`;
+          const seedRes = await createConversationViaBridge(
+            {
+              projectId: nativeProjectId,
+              title: seedTitle,
+              tags: ['research-projects'],
+            },
+            cfg
+          );
+          if (seedRes.ok && seedRes.conversation?.id) {
+            const returnedProjId = seedRes.conversation.projectId || '';
+            if (!returnedProjId || returnedProjId === nativeProjectId) {
+              try {
+                linkConversationToProject(cfg, seedRes.conversation.id, updatedProject.id, {
+                  title: seedRes.conversation.title || seedTitle,
+                  isSeed: true,
+                });
+              } catch (linkErr) {
+                console.error('[rp_bind_native_project] linkConversationToProject warning:', linkErr);
+              }
+              sidebarInitialized = true;
+              seedConversation = seedRes.conversation;
+            } else {
+              sidebarPendingReload = true;
+            }
+          } else {
+            sidebarPendingReload = true;
+            seedError = seedRes.error || null;
+          }
+        }
+
+        const effectiveInitialized = Boolean(sidebarInitialized || nativeConvs.length > 0);
+        let hint;
+        if (sidebarInitialized) {
+          hint = `已登记「${updatedProject.name}」为原生项目并初始化空闲会话，现可在 Antigravity 左侧项目栏直接展开使用`;
+        } else if (nativeConvs.length > 0) {
+          hint = `项目「${updatedProject.name}」已关联原生项目且已有对话，可在 Antigravity 左侧项目栏直接查看`;
+        } else if (sidebarPendingReload) {
+          hint = `已登记「${updatedProject.name}」为原生项目，但当前运行中的 Antigravity 尚未热加载新项目配置；请重启 Antigravity 后再发消息或点此按钮初始化左侧栏分组`;
+        } else {
+          hint = '已登记为 Antigravity 原生项目，发送首条消息后将出现在左侧项目栏';
+        }
+
+        return {
+          content: [{ type: 'text', text: hint }],
+          structuredContent: {
+            ok: true,
+            alreadyLinked,
+            created,
+            nativeProjectId,
+            filePath,
+            project: updatedProject,
+            sidebarInitialized: effectiveInitialized,
+            sidebarPendingReload,
+            seedConversation,
+            seedError,
+            hint,
+          },
+        };
+      } catch (err) {
+        return toolErrorResult(
+          err instanceof Error ? err.message : String(err),
+          err?.code || 'BIND_NATIVE_PROJECT_ERROR'
         );
       }
     }

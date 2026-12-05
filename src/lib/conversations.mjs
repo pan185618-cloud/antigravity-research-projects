@@ -175,6 +175,10 @@ const DEFAULT_MAX_TRANSCRIPT_BYTES = 512 * 1024;
 const DEFAULT_MAX_CONV_DELIVERABLES = 6;
 const TRANSCRIPT_CACHE_MAX = 400;
 const transcriptPathCache = new Map();
+const TRANSCRIPT_CTX_MAX_BYTES = 16 * 1024;
+const TRANSCRIPT_CTX_CACHE_MAX = 500;
+const transcriptContextCache = new Map();
+const PENDING_LINK_TTL_MS = 5 * 60 * 1000;
 
 const WRITE_TOOL_NAMES = new Set([
   'write_file',
@@ -745,6 +749,11 @@ export function loadConversationsByProject(options = {}) {
       const lastModifiedTime = normalizeSqlTimestamp(row.last_modified_time);
       const lastUserInputTime = normalizeSqlTimestamp(row.last_user_input_time);
       const workspacePaths = parseWorkspaceUris(row.workspace_uris);
+      const inferredWorkspacePaths =
+        (projectId === 'outside-of-project' || projectId === '__standalone__') &&
+        workspacePaths.length === 0
+          ? readTranscriptProjectContext(id, options).folderPaths
+          : [];
       const outputs = scanBrainConversationOutputs(id, options);
       let deliverables;
       let deliverableCount;
@@ -799,6 +808,7 @@ export function loadConversationsByProject(options = {}) {
         groupId: String(row.group_id || ''),
         notFullyIdle: Boolean(row.not_fully_idle),
         workspacePaths,
+        inferredWorkspacePaths,
         outputs,
         outputCount: outputs.length,
         deliverables,
@@ -853,6 +863,161 @@ function isSameOrSubFolder(candidatePath, parentPath) {
   return candidatePath.startsWith(prefix);
 }
 
+function extractUserMessageText(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  if (typeof obj.content === 'string') return obj.content;
+  if (typeof obj.text === 'string') return obj.text;
+  if (typeof obj.message?.content === 'string') return obj.message.content;
+  if (Array.isArray(obj.content)) {
+    return obj.content
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function parseProjectContextFromText(text) {
+  if (typeof text !== 'string' || !text) {
+    return { folderPaths: [], projectName: '' };
+  }
+  const folderPaths = [];
+  const seen = new Set();
+  const addPath = (raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean.startsWith('/')) return;
+    const resolved = resolve(clean);
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      folderPaths.push(resolved);
+    }
+  };
+
+  let projectName = '';
+  const ctxIdx = text.indexOf('[项目上下文]');
+  if (ctxIdx >= 0) {
+    const block = text.slice(ctxIdx);
+    const lines = block.split(/\r?\n/);
+    let inFolders = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (line.startsWith('</USER_REQUEST>')) break;
+      if (i > 0 && line === '') {
+        if (inFolders) break;
+        continue;
+      }
+      if (!projectName && line.startsWith('项目名称：')) {
+        projectName = line.slice('项目名称：'.length).trim();
+        continue;
+      }
+      if (line === '课题目录：') {
+        inFolders = true;
+        continue;
+      }
+      if (inFolders) {
+        if (line.startsWith('- /')) {
+          addPath(line.slice(2));
+        } else if (line.startsWith('- ')) {
+          // non-absolute entry
+        } else {
+          inFolders = false;
+        }
+      }
+    }
+  }
+
+  const prefixRe = /\[(?:科研课题|自定义科研项目)：([^\]\r\n]*?)（本地目录：(\/[^\]\r\n]+)）\]/g;
+  let m;
+  while ((m = prefixRe.exec(text)) !== null) {
+    if (!projectName && m[1]) {
+      projectName = m[1].trim();
+    }
+    if (m[2]) {
+      addPath(m[2]);
+    }
+  }
+
+  return { folderPaths, projectName };
+}
+
+export function readTranscriptProjectContext(convId, options = {}) {
+  const empty = { folderPaths: [], projectName: '' };
+  if (!convId || typeof convId !== 'string') return empty;
+  if (convId.includes('/') || convId.includes('\\') || convId.includes('..') || convId.includes('\0')) {
+    return empty;
+  }
+
+  const brainDir = getDefaultBrainDir(options);
+  const transcriptPath = join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  let st;
+  try {
+    st = statSync(transcriptPath);
+    if (!st.isFile() || st.size === 0) return empty;
+  } catch {
+    return empty;
+  }
+
+  const cacheKey = `${transcriptPath}|${st.size}|${st.mtimeMs}`;
+  const cached = transcriptContextCache.get(cacheKey);
+  if (cached) return cached;
+
+  let headText = '';
+  let fd;
+  try {
+    const readLen = Math.min(st.size, TRANSCRIPT_CTX_MAX_BYTES);
+    const buf = Buffer.allocUnsafe(readLen);
+    fd = openSync(transcriptPath, 'r');
+    const bytesRead = readSync(fd, buf, 0, readLen, 0);
+    headText = buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return empty;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  let parsedResult = empty;
+  const lines = headText.split(/\r?\n/);
+  const limit = Math.min(lines.length, 3);
+  for (let i = 0; i < limit; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    let obj;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== 'object') continue;
+    const typeUpper = String(obj.type || '').toUpperCase();
+    const roleLower = String(obj.role || '').toLowerCase();
+    if (
+      i === 0 ||
+      typeUpper === 'USER_INPUT' ||
+      roleLower === 'user'
+    ) {
+      const contentText = extractUserMessageText(obj);
+      const ctx = parseProjectContextFromText(contentText);
+      if (ctx.folderPaths.length > 0 || ctx.projectName) {
+        parsedResult = ctx;
+        break;
+      }
+    }
+  }
+
+  if (transcriptContextCache.size >= TRANSCRIPT_CTX_CACHE_MAX) {
+    const firstKey = transcriptContextCache.keys().next().value;
+    if (firstKey !== undefined) transcriptContextCache.delete(firstKey);
+  }
+  transcriptContextCache.set(cacheKey, parsedResult);
+  return parsedResult;
+}
+
 export function getConversationsForProject(project, convData, options = {}) {
   if (!project || !convData) return [];
 
@@ -876,22 +1041,60 @@ export function getConversationsForProject(project, convData, options = {}) {
     }
   }
 
-  if (project.source === 'native' && projectIds.length === 1) {
-    matched.sort((a, b) => (b.lastModifiedTime || '').localeCompare(a.lastModifiedTime || ''));
-    if (options?.enrichDeliverables) {
-      const folderRoots = (project.folders || []).map((f) => f?.path).filter(Boolean);
-      return enrichConversationsWithDeliverables(matched, {
-        brainDir: options.brainDir,
-        allowedRoots: options.allowedRoots || folderRoots,
-        outputsIndex: options.outputsIndex,
-        maxItems: options.maxItems,
-        maxConversationsToScan: options.maxConversationsToScan,
-      });
-    }
-    return matched;
+  const conversationLinks =
+    options?.conversationLinks && typeof options.conversationLinks === 'object'
+      ? options.conversationLinks
+      : {};
+  const allById = new Map();
+  for (const conv of convData.all || []) {
+    if (conv?.id) allById.set(conv.id, conv);
   }
 
-  // For research_dir and custom projects, also match conversations whose workspacePaths intersect project folders
+  const nowMs = Date.now();
+  for (const [convId, link] of Object.entries(conversationLinks)) {
+    if (!convId || !link) continue;
+    const linkedProjId = typeof link === 'string' ? link : link.projectId;
+    if (linkedProjId !== project.id) continue;
+    if (seen.has(convId)) continue;
+
+    const existingConv = allById.get(convId);
+    if (existingConv) {
+      seen.add(convId);
+      matched.push(existingConv);
+      continue;
+    }
+
+    const createdAt = typeof link === 'object' && link.createdAt ? String(link.createdAt) : '';
+    const createdMs = createdAt ? Date.parse(createdAt) : NaN;
+    if (Number.isFinite(createdMs) && nowMs - createdMs <= PENDING_LINK_TTL_MS && nowMs - createdMs >= -60_000) {
+      const isSeed = typeof link === 'object' && Boolean(link.isSeed);
+      const title =
+        (typeof link === 'object' && link.title ? String(link.title).trim() : '') ||
+        (isSeed ? '课题会话' : '新对话（运行中）');
+      seen.add(convId);
+      matched.push({
+        id: convId,
+        projectId: project.id,
+        title: title.slice(0, 160),
+        preview: '',
+        stepCount: 0,
+        lastModifiedTime: createdAt,
+        lastUserInputTime: createdAt,
+        status: isSeed ? 'CASCADE_RUN_STATUS_IDLE' : 'CASCADE_RUN_STATUS_RUNNING',
+        source: '',
+        agentName: '',
+        groupId: '',
+        notFullyIdle: !isSeed,
+        workspacePaths: [],
+        inferredWorkspacePaths: [],
+        outputs: [],
+        outputCount: 0,
+        deliverables: [],
+        deliverableCount: 0,
+      });
+    }
+  }
+
   const folderPaths = [];
   const seenFolders = new Set();
   for (const f of project.folders || []) {
@@ -903,18 +1106,33 @@ export function getConversationsForProject(project, convData, options = {}) {
   }
 
   if (folderPaths.length > 0) {
+    const matchWorkspacePaths = !(project.source === 'native' && projectIds.length === 1);
     const allowParentMatch = project.source !== 'research_dir';
     for (const conv of convData.all || []) {
       if (!conv?.id || seen.has(conv.id)) continue;
-      const intersects = (conv.workspacePaths || []).some((wp) => {
-        const wpCanon = canonicalFolderPath(wp);
-        if (!wpCanon) return false;
-        return folderPaths.some((fpCanon) =>
-          isSameOrSubFolder(wpCanon, fpCanon) ||
-          (allowParentMatch && isSameOrSubFolder(fpCanon, wpCanon))
-        );
-      });
-      if (intersects) {
+
+      let isMatch = false;
+      if (matchWorkspacePaths && Array.isArray(conv.workspacePaths) && conv.workspacePaths.length > 0) {
+        isMatch = conv.workspacePaths.some((wp) => {
+          const wpCanon = canonicalFolderPath(wp);
+          if (!wpCanon) return false;
+          return folderPaths.some(
+            (fpCanon) =>
+              isSameOrSubFolder(wpCanon, fpCanon) ||
+              (allowParentMatch && isSameOrSubFolder(fpCanon, wpCanon))
+          );
+        });
+      }
+
+      if (!isMatch && Array.isArray(conv.inferredWorkspacePaths) && conv.inferredWorkspacePaths.length > 0) {
+        isMatch = conv.inferredWorkspacePaths.some((ip) => {
+          const ipCanon = canonicalFolderPath(ip);
+          if (!ipCanon) return false;
+          return folderPaths.some((fpCanon) => ipCanon === fpCanon);
+        });
+      }
+
+      if (isMatch) {
         seen.add(conv.id);
         matched.push(conv);
       }

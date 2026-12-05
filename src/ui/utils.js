@@ -250,7 +250,7 @@ export function getProjectSourceBadge(project) {
       ? project.linkedNativeProjectIds.length
       : 0;
     if (linkedCount > 0) {
-      return { label: '课题 · 已关联对话', className: 'research-linked' };
+      return { label: '课题 · 已关联原生', className: 'research-linked' };
     }
     return { label: '课题目录', className: 'research' };
   }
@@ -405,10 +405,20 @@ export function normalizeConversation(raw) {
   const deliverableCount = Number.isFinite(Number(raw.deliverableCount))
     ? Number(raw.deliverableCount)
     : (deliverables ? deliverables.length : outputs.length);
+  const projectId = String(raw.projectId || '');
+  const status = String(raw.status || '');
+  const notFullyIdle = Boolean(raw.notFullyIdle);
+  const isOutsideProject = projectId === 'outside-of-project' || projectId === '__standalone__';
+  const isRunning = notFullyIdle || status.includes('RUNNING');
 
   return {
     ...raw,
     id,
+    projectId,
+    status,
+    notFullyIdle,
+    isOutsideProject,
+    isRunning,
     title: raw.title || raw.name || '未命名对话',
     summary: raw.summary || raw.snippet || raw.preview || '',
     updatedAt,

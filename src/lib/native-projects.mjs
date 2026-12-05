@@ -1,7 +1,18 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export function getDefaultProjectsDir() {
   return join(homedir(), '.gemini', 'config', 'projects');
@@ -145,4 +156,142 @@ export function loadNativeProjects(options = {}) {
 
   projects.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
   return projects;
+}
+
+function safeRealpath(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return '';
+  const abs = resolve(targetPath.trim());
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+export function detectGitFolderInfo(folderPath) {
+  let current = safeRealpath(folderPath);
+  if (!current) return { isGit: false, defaultBranch: null };
+
+  for (let depth = 0; depth < 10; depth += 1) {
+    const gitEntry = join(current, '.git');
+    if (existsSync(gitEntry)) {
+      let defaultBranch = 'main';
+      try {
+        const originHeadPath = join(gitEntry, 'refs', 'remotes', 'origin', 'HEAD');
+        if (existsSync(originHeadPath)) {
+          const headText = readFileSync(originHeadPath, 'utf8').trim();
+          const m = headText.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/);
+          if (m && m[1] && m[1].trim()) {
+            defaultBranch = m[1].trim();
+          }
+        }
+      } catch {
+        // Fallback to 'main'
+      }
+      return { isGit: true, defaultBranch };
+    }
+    const parent = dirname(current);
+    if (!parent || parent === current) break;
+    current = parent;
+  }
+
+  return { isGit: false, defaultBranch: null };
+}
+
+export function ensureNativeProjectForFolder({ name, folderPath, projectsDir } = {}) {
+  if (typeof folderPath !== 'string' || !folderPath.trim()) {
+    const err = new Error('folderPath is required.');
+    err.code = 'EINVAL';
+    throw err;
+  }
+
+  const resolvedInput = resolve(folderPath.trim());
+  let realFolderPath;
+  try {
+    realFolderPath = realpathSync(resolvedInput);
+    if (!statSync(realFolderPath).isDirectory()) {
+      const err = new Error(`目标路径不是有效文件夹：${resolvedInput}`);
+      err.code = 'EINVAL';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'EINVAL') throw err;
+    const notDirErr = new Error(`目标文件夹不存在或无法访问：${resolvedInput}`);
+    notDirErr.code = 'ENOENT';
+    throw notDirErr;
+  }
+
+  const targetDir = projectsDir || getDefaultProjectsDir();
+  const existingProjects = loadNativeProjects({ projectsDir: targetDir });
+  for (const existing of existingProjects) {
+    if (!existing || existing.isSystemProject) continue;
+    const matched = (existing.folders || []).some((f) => {
+      if (!f || !f.path || f.exists === false) return false;
+      return safeRealpath(f.path) === realFolderPath;
+    });
+    if (matched) {
+      return {
+        project: existing,
+        created: false,
+        filePath: null,
+      };
+    }
+  }
+
+  mkdirSync(targetDir, { recursive: true });
+  const id = randomUUID();
+  const cleanName = String(name || basename(realFolderPath) || id).trim().slice(0, 200) || id;
+  const gitInfo = detectGitFolderInfo(realFolderPath);
+  const folderUri = pathToFileURL(realFolderPath).href;
+  const resource = gitInfo.isGit
+    ? {
+        gitFolder: {
+          folderUri,
+          defaultBranch: gitInfo.defaultBranch || 'main',
+        },
+      }
+    : {
+        folderUri,
+      };
+
+  const payload = {
+    id,
+    name: cleanName,
+    projectResources: {
+      resources: [resource],
+    },
+    permissionGrants: {
+      v2Migrated: true,
+    },
+    settings: {},
+    isWorkspaceOnly: false,
+  };
+
+  const filePath = join(targetDir, `${id}.json`);
+  const tmpPath = join(
+    targetDir,
+    `.${id}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  );
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o644,
+  });
+  try {
+    chmodSync(tmpPath, 0o644);
+  } catch {
+    // Best effort
+  }
+  renameSync(tmpPath, filePath);
+  try {
+    chmodSync(filePath, 0o644);
+  } catch {
+    // Best effort
+  }
+
+  const parsed = parseNativeProjectFile(filePath);
+  return {
+    project: parsed,
+    created: true,
+    filePath,
+  };
 }

@@ -92,6 +92,7 @@ const state = {
   },
   composerSubmitting: false,
   composerBridgeFallback: null,
+  bindingNativeProject: false,
   optimisticConv: null,
   outputTab: 'deliverables',
   outputFilter: 'all',
@@ -154,18 +155,19 @@ function getActiveProject() {
   return (state.projects || []).find((p) => p.id === state.activeProjectId) || null;
 }
 
-function showToast(kind, text) {
+function showToast(kind, text, durationMs = 3400) {
   if (!text) return;
   const id = ++toastSeq;
   state.toasts = [...state.toasts.slice(-3), { id, kind: kind || 'info', text: String(text) }];
   render();
+  const timeout = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0 ? Number(durationMs) : 3400;
   setTimeout(() => {
     const next = state.toasts.filter((t) => t.id !== id);
     if (next.length !== state.toasts.length) {
       state.toasts = next;
       render();
     }
-  }, 3400);
+  }, timeout);
 }
 
 function applyHostContext(ctx) {
@@ -721,7 +723,12 @@ async function selectProject(projectId, options = {}) {
     scrollHighlightedConversation();
   }
   if (options.fromSidebarConv) {
-    showToast('info', '已定位该对话，请在左侧原生项目栏打开继续');
+    const matchedConv = (state.activeDetail?.conversations || []).find((c) => c.id === options.highlightConvId)
+      || (state.sidebarConvsByProject[projectId]?.items || []).find((c) => c.id === options.highlightConvId);
+    const msg = matchedConv?.isOutsideProject
+      ? '已定位该对话，可在左侧栏底部 Conversations 打开继续'
+      : '已定位该对话，请在左侧原生项目栏打开继续';
+    showToast('info', msg);
   }
 }
 
@@ -1202,6 +1209,44 @@ async function handleDeleteProject() {
   render();
 }
 
+async function handleBindNativeProject() {
+  if (state.bindingNativeProject || !state.activeProjectId) return;
+  const projectId = state.activeProjectId;
+  state.bindingNativeProject = true;
+  render();
+
+  const res = await callTool('rp_bind_native_project', { projectId });
+  state.bindingNativeProject = false;
+
+  if (!res.ok || res.structured?.ok === false) {
+    render();
+    showToast('error', res.structured?.error || res.text || '登记原生项目失败');
+    return;
+  }
+
+  if (res.structured?.project) {
+    upsertProjectInList(res.structured.project);
+  }
+  if (res.structured?.seedConversation?.id) {
+    state.highlightConvId = res.structured.seedConversation.id;
+  }
+  const toastLevel = res.structured?.sidebarPendingReload ? 'info' : 'success';
+  const toastText =
+    res.structured?.hint ||
+    res.text ||
+    '已登记为 Antigravity 原生项目（如左侧栏未自动出现，刷新或重启 Antigravity 即可看到）';
+  showToast(toastLevel, toastText, 5500);
+  render();
+  const tasks = [
+    loadProjectDetail(projectId, { preserveUi: true }),
+    loadBootstrap({ silent: true }),
+  ];
+  if (state.expandedProjectIds.includes(projectId)) {
+    tasks.push(loadSidebarProjectConvs(projectId, { limit: 5, offset: 0, append: false }));
+  }
+  await Promise.all(tasks);
+}
+
 async function handleSubmitComposer() {
   if (state.composerSubmitting || !state.activeProjectId) return;
   const prompt = (state.composer.prompt || '').trim();
@@ -1236,8 +1281,12 @@ async function handleSubmitComposer() {
       prompt: '',
     };
     state.composerBridgeFallback = null;
+    const createdConvId = res.structured?.conversation?.id || res.structured?.conversationId || null;
+    if (createdConvId) {
+      state.highlightConvId = createdConvId;
+    }
     const hintMsg = res.structured?.openHint || res.text || '已创建项目对话，请在左侧原生项目栏打开继续';
-    showToast('success', hintMsg);
+    showToast('success', hintMsg, 5500);
     render();
     const tasks = [
       loadProjectDetail(targetProjectId, { preserveUi: true }),
@@ -1278,9 +1327,20 @@ async function handleDiscussPreviewFile() {
   state.preview.creatingConv = false;
   if (res.ok) {
     state.preview.bridgeFallback = null;
-    showToast('success', res.structured?.openHint || res.text || '已创建聚焦该文档的新对话');
+    const createdConvId = res.structured?.conversation?.id || res.structured?.conversationId || null;
+    if (createdConvId) {
+      state.highlightConvId = createdConvId;
+    }
+    showToast('success', res.structured?.openHint || res.text || '已创建聚焦该文档的新对话', 5500);
     render();
-    await loadProjectDetail(state.activeProjectId, { preserveUi: true });
+    const tasks = [
+      loadProjectDetail(state.activeProjectId, { preserveUi: true }),
+      loadBootstrap({ silent: true }),
+    ];
+    if (state.expandedProjectIds.includes(state.activeProjectId)) {
+      tasks.push(loadSidebarProjectConvs(state.activeProjectId, { limit: 5, offset: 0, append: false }));
+    }
+    await Promise.all(tasks);
     return;
   }
 
@@ -1808,6 +1868,9 @@ async function handleAction(el) {
       return;
     case 'submit-composer':
       await handleSubmitComposer();
+      return;
+    case 'bind-native-project':
+      await handleBindNativeProject();
       return;
     case 'dismiss-bridge-fallback':
       state.composerBridgeFallback = null;

@@ -107,8 +107,9 @@ function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function startMockLanguageServer(expectedCsrf) {
+async function startMockLanguageServer(expectedCsrf, options = {}) {
   const receivedRequests = [];
+  let seq = 0;
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -126,9 +127,21 @@ async function startMockLanguageServer(expectedCsrf) {
       req.headers['connect-protocol-version'] === '1' &&
       req.headers['x-antigravity-csrf-token'] === expectedCsrf
     ) {
+      seq += 1;
+      if (typeof options.onCreateConversation === 'function') {
+        const custom = options.onCreateConversation({ body, seq });
+        if (custom) {
+          res.writeHead(custom.status || 200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(custom.body));
+          return;
+        }
+      }
+      const convId = options.sequentialIds
+        ? `conv-created-${String(seq).padStart(3, '0')}`
+        : 'conv-created-001';
       const responsePayload = {
         conversation: {
-          id: 'conv-created-001',
+          id: convId,
           metadata: {
             projectId: body.projectId || '',
             createTime: '2026-12-04T10:00:00.000Z',
@@ -819,7 +832,7 @@ try {
   });
 
   // 8. End-to-end MCP Server test via StdioClientTransport
-  await runTest('MCP server E2E: resource + all 17 tools + tool name length guard + security rejections over StdioClientTransport', async () => {
+  await runTest('MCP server E2E: resource + all 18 tools + tool name length guard + security rejections over StdioClientTransport', async () => {
     const fakeCsrf = 'csrf-e2e-secret-xyz123456';
     const mockLs = await startMockLanguageServer(fakeCsrf);
     const bridge = await startBridgeServer({
@@ -858,7 +871,7 @@ try {
       const resRead = await client.readResource({ uri: 'ui://antigravity-research-projects/app.html' });
       assert.equal(resRead.contents[0].mimeType, 'text/html;profile=mcp-app');
 
-      // 17 Tools check + Antigravity internal full tool name <= 64 guard
+      // 18 Tools check + Antigravity internal full tool name <= 64 guard
       const { tools } = await client.listTools();
       const expectedTools = [
         'open_research_projects',
@@ -878,8 +891,9 @@ try {
         'rp_list_project_convs',
         'rp_update_ui_state',
         'rp_manage_progress',
+        'rp_bind_native_project',
       ];
-      assert.equal(tools.length, 17, `Expected 17 tools, got ${tools.length}`);
+      assert.equal(tools.length, 18, `Expected 18 tools, got ${tools.length}`);
       for (const tool of tools) {
         const fullName = `mcp_antigravity-research-projects_rp_${tool.name}`;
         assert.ok(
@@ -1434,14 +1448,53 @@ try {
       assert.equal(convA.structuredContent.ok, true);
       assert.equal(mockLs.receivedRequests[0].body.projectId, 'nat-exact');
 
-      // rp_create_conversation on research_dir without native project prepends local folder hint
+      // rp_create_conversation on research_dir without native project auto-registers native project JSON
       const convB = await client.callTool({
         name: 'rp_create_conversation',
         arguments: { projectId: topicBProj.id, title: '课题B新对话', prompt: '梳理文献' },
       });
       assert.equal(convB.structuredContent.ok, true);
-      assert.equal(mockLs.receivedRequests[1].body.projectId, undefined);
+      assert.equal(convB.structuredContent.nativeProjectRegistered, true);
+      const registeredBId = convB.structuredContent.nativeProjectId;
+      assert.ok(typeof registeredBId === 'string' && registeredBId.length > 0);
+      assert.equal(mockLs.receivedRequests[1].body.projectId, registeredBId);
+      assert.ok(existsSync(join(e2eProjectsDir, `${registeredBId}.json`)));
       assert.ok(mockLs.receivedRequests[1].body.prompt[0].text.includes(realpathSync(e2eTopicB)));
+
+      // Second call on same research_dir reuses the same native project id idempotently
+      const convB2 = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: { projectId: topicBProj.id, title: '课题B二次对话', prompt: '继续梳理' },
+      });
+      assert.equal(convB2.structuredContent.ok, true);
+      assert.equal(convB2.structuredContent.nativeProjectRegistered, false);
+      assert.equal(convB2.structuredContent.nativeProjectId, registeredBId);
+      assert.equal(mockLs.receivedRequests[2].body.projectId, registeredBId);
+
+      // Custom project without autoRegisterNativeProject still links immediately via conversationLinks
+      const customNoNative = await client.callTool({
+        name: 'rp_create_project',
+        arguments: { name: '无原生自动关联测试课题' },
+      });
+      const customNoNativeId = customNoNative.structuredContent.project.id;
+      const convCustom = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: {
+          projectId: customNoNativeId,
+          title: '自定义课题立即可见对话',
+          prompt: '测试立即出现在工作台',
+          autoRegisterNativeProject: false,
+        },
+      });
+      assert.equal(convCustom.structuredContent.ok, true);
+      assert.equal(mockLs.receivedRequests[3].body.projectId, undefined);
+      const detailCustom = await client.callTool({
+        name: 'rp_get_project_detail',
+        arguments: { projectId: customNoNativeId },
+      });
+      assert.equal(detailCustom.structuredContent.conversations.length, 1);
+      assert.equal(detailCustom.structuredContent.conversations[0].id, convCustom.structuredContent.conversation.id);
+      assert.equal(detailCustom.structuredContent.conversations[0].title, '自定义课题立即可见对话');
 
       // rp_manage_roots list / add / remove / invalid / reset
       const rootsList = await client.callTool({ name: 'rp_manage_roots', arguments: { action: 'list' } });
@@ -2386,6 +2439,321 @@ try {
       assert.equal(convAfterClear.structuredContent.ok, true);
       const sentAfterClear = mockLs.receivedRequests[1].body.prompt[0].text;
       assert.ok(!sentAfterClear.includes('当前推进进度：'));
+    } finally {
+      await client.close();
+      await bridge.close();
+      await mockLs.close();
+    }
+  });
+
+  // 16. Outside-of-project transcript recovery, fallback retry on LS 404, & rp_bind_native_project
+  await runTest('v1.2 outside-of-project transcript recovery, LS 404 retry fallback & rp_bind_native_project', async () => {
+    const v12Root = join(rootTmp, 'v12-root');
+    const v12DataDir = join(rootTmp, 'v12-data');
+    const v12ProjectsDir = join(rootTmp, 'v12-projects');
+    const v12BrainDir = join(rootTmp, 'v12-brain');
+    const v12DbPath = join(rootTmp, 'v12-summaries.db');
+    const v12TopicA = join(v12Root, '白内障生信（测试）');
+    const v12TopicB = join(v12Root, '热浪队列（测试）');
+    mkdirSync(v12TopicA, { recursive: true });
+    mkdirSync(v12TopicB, { recursive: true });
+    mkdirSync(v12DataDir, { recursive: true });
+    mkdirSync(v12ProjectsDir, { recursive: true });
+    mkdirSync(v12BrainDir, { recursive: true });
+
+    // Parent root also registered as a native project to confirm parent does NOT steal child inferred conversations
+    writeFileSync(
+      join(v12ProjectsDir, 'nat-root.json'),
+      JSON.stringify({
+        id: 'nat-root',
+        name: '科研根工作区',
+        projectResources: { resources: [{ folderUri: pathToFileURL(v12Root).href }] },
+      }),
+      'utf8'
+    );
+
+    const db12 = new DatabaseSync(v12DbPath);
+    db12.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT "",
+        source text NOT NULL DEFAULT "",
+        project_id text NOT NULL DEFAULT "",
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        not_fully_idle numeric NOT NULL DEFAULT 0,
+        killed numeric NOT NULL DEFAULT 0,
+        last_user_input_time datetime NOT NULL,
+        group_id text NOT NULL DEFAULT ""
+      );
+    `);
+    const ins12 = db12.prepare(`
+      INSERT INTO conversation_summaries (
+        conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, source, project_id, parent_conversation_id,
+        killed, last_user_input_time
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins12.run('out-a', 'Cataract Review', '检查代码', 12, '2026-12-05 10:25:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 'outside-of-project', '', 0, '2026-12-05 10:25:00+00:00');
+    ins12.run('out-b', '热浪交接', '检查进度', 8, '2026-12-05 09:50:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 'outside-of-project', '', 0, '2026-12-05 09:50:00+00:00');
+    ins12.run('out-unrelated', '无关闲聊', '闲聊', 2, '2026-12-05 08:00:00+00:00', '', 'CASCADE_RUN_STATUS_IDLE', '', 'outside-of-project', '', 0, '2026-12-05 08:00:00+00:00');
+    db12.close();
+
+    // Transcripts for out-a ([项目上下文]) and out-b (no-context prefix) and out-unrelated
+    mkdirSync(join(v12BrainDir, 'out-a', '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(
+      join(v12BrainDir, 'out-a', '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: `<USER_REQUEST>\n[项目上下文]\n项目名称：白内障生信（测试）\n课题目录：\n- ${realpathSync(v12TopicA)}\n\n读取交接文档\n</USER_REQUEST>`,
+      }) + '\n',
+      'utf8'
+    );
+    mkdirSync(join(v12BrainDir, 'out-b', '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(
+      join(v12BrainDir, 'out-b', '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: `[科研课题：热浪队列（测试）（本地目录：${realpathSync(v12TopicB)}）]\n\n看看进度`,
+      }) + '\n',
+      'utf8'
+    );
+    mkdirSync(join(v12BrainDir, 'out-unrelated', '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(
+      join(v12BrainDir, 'out-unrelated', '.system_generated', 'logs', 'transcript.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: '今天天气不错',
+      }) + '\n',
+      'utf8'
+    );
+
+    const fakeCsrf = 'csrf-v12-secret-token-321';
+    const mockLs = await startMockLanguageServer(fakeCsrf, {
+      sequentialIds: true,
+      onCreateConversation: ({ body }) => {
+        // Simulate running LS not recognizing freshly written native project JSON yet
+        if (body.projectId && body.projectId !== 'nat-root') {
+          return {
+            status: 404,
+            body: { message: 'project not found in running LS' },
+          };
+        }
+        return null;
+      },
+    });
+    const bridge = await startBridgeServer({
+      dataDir: v12DataDir,
+      lsAddress: mockLs.address,
+      csrfToken: fakeCsrf,
+    });
+
+    const client = new Client({ name: 'self-test-v12-client', version: '1.2.0' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [join(PLUGIN_ROOT, 'src', 'server.mjs')],
+      env: {
+        ...process.env,
+        RESEARCH_PROJECTS_DATA_DIR: v12DataDir,
+        RESEARCH_PROJECTS_PROJECTS_DIR: v12ProjectsDir,
+        RESEARCH_PROJECTS_SUMMARIES_DB: v12DbPath,
+        RESEARCH_PROJECTS_BRAIN_DIR: v12BrainDir,
+        RESEARCH_PROJECTS_SIDECARS_DIR: sidecarsDir,
+        RESEARCH_PROJECTS_CONFIG_JSON: configJsonPath,
+        RESEARCH_PROJECTS_PLUGINS_DIR: pluginsDir,
+        RESEARCH_PROJECTS_ROOTS: v12Root,
+        RESEARCH_PROJECTS_OPEN_DRY_RUN: '1',
+        RESEARCH_PROJECTS_SKIP_AGY_MODELS: '1',
+      },
+    });
+
+    try {
+      await client.connect(transport);
+
+      const boot = await client.callTool({ name: 'rp_bootstrap', arguments: {} });
+      const projA = boot.structuredContent.projects.find((p) => p.name === '白内障生信（测试）');
+      const projB = boot.structuredContent.projects.find((p) => p.name === '热浪队列（测试）');
+      const rootProj = boot.structuredContent.projects.find((p) => p.id === 'nat-root');
+      assert.ok(projA && projB && rootProj);
+      assert.equal(projA.conversationCount, 1);
+      assert.equal(projB.conversationCount, 1);
+      assert.equal(rootProj.conversationCount, 0, 'Parent native project must not match child inferred conversations');
+
+      const detA = await client.callTool({ name: 'rp_get_project_detail', arguments: { projectId: projA.id } });
+      assert.deepEqual(detA.structuredContent.conversations.map((c) => c.id), ['out-a']);
+      const detB = await client.callTool({ name: 'rp_get_project_detail', arguments: { projectId: projB.id } });
+      assert.deepEqual(detB.structuredContent.conversations.map((c) => c.id), ['out-b']);
+
+      // rp_bind_native_project: create, idempotent reuse, and no-folder rejection (when LS returns 404)
+      const bindB1 = await client.callTool({ name: 'rp_bind_native_project', arguments: { projectId: projB.id } });
+      assert.equal(bindB1.structuredContent.ok, true);
+      assert.equal(bindB1.structuredContent.created, true);
+      assert.equal(bindB1.structuredContent.alreadyLinked, false);
+      assert.equal(bindB1.structuredContent.sidebarInitialized, false);
+      assert.equal(bindB1.structuredContent.sidebarPendingReload, true);
+      assert.ok(existsSync(bindB1.structuredContent.filePath));
+      const parsedBJson = JSON.parse(readFileSync(bindB1.structuredContent.filePath, 'utf8'));
+      assert.equal(parsedBJson.id, bindB1.structuredContent.nativeProjectId);
+      assert.equal(parsedBJson.name, '热浪队列（测试）');
+      assert.equal(parsedBJson.permissionGrants.v2Migrated, true);
+
+      const bindB2 = await client.callTool({ name: 'rp_bind_native_project', arguments: { projectId: projB.id } });
+      assert.equal(bindB2.structuredContent.ok, true);
+      assert.equal(bindB2.structuredContent.created, false);
+      assert.equal(bindB2.structuredContent.alreadyLinked, true);
+      assert.equal(bindB2.structuredContent.nativeProjectId, bindB1.structuredContent.nativeProjectId);
+
+      const noFolderProj = await client.callTool({
+        name: 'rp_create_project',
+        arguments: { name: '无目录测试项目' },
+      });
+      const bindNoFolder = await client.callTool({
+        name: 'rp_bind_native_project',
+        arguments: { projectId: noFolderProj.structuredContent.project.id },
+      });
+      assert.equal(bindNoFolder.isError, true);
+      assert.equal(bindNoFolder.structuredContent.code, 'EINVAL');
+
+      // rp_create_conversation on projA: auto-registers native JSON, gets 404 from running LS, retries without projectId,
+      // persists conversationLinks, and appears immediately in rp_get_project_detail and rp_list_project_convs
+      const beforeConvAReqs = mockLs.receivedRequests.length;
+      const convA = await client.callTool({
+        name: 'rp_create_conversation',
+        arguments: { projectId: projA.id, title: '重试兜底测试对话', prompt: '请立即出现在工作台' },
+      });
+      assert.equal(convA.structuredContent.ok, true);
+      assert.equal(convA.structuredContent.nativeProjectRegistered, true);
+      assert.equal(convA.structuredContent.nativeProjectPendingReload, true);
+      assert.ok(convA.structuredContent.openHint.includes('刷新或重启 Antigravity'));
+      assert.equal(mockLs.receivedRequests.length, beforeConvAReqs + 2);
+      assert.equal(mockLs.receivedRequests[beforeConvAReqs].body.projectId, convA.structuredContent.nativeProjectId);
+      assert.equal(mockLs.receivedRequests[beforeConvAReqs + 1].body.projectId, undefined);
+
+      const detAAfter = await client.callTool({ name: 'rp_get_project_detail', arguments: { projectId: projA.id } });
+      assert.equal(detAAfter.structuredContent.conversations.length, 2);
+      assert.equal(detAAfter.structuredContent.conversations[0].id, convA.structuredContent.conversation.id);
+      assert.equal(detAAfter.structuredContent.conversations[0].title, '重试兜底测试对话');
+
+      const listConvsA = await client.callTool({
+        name: 'rp_list_project_convs',
+        arguments: { projectId: projA.id, limit: 10, offset: 0 },
+      });
+      assert.equal(listConvsA.structuredContent.total, 2);
+      assert.equal(listConvsA.structuredContent.conversations[0].id, convA.structuredContent.conversation.id);
+    } finally {
+      await client.close();
+      await bridge.close();
+      await mockLs.close();
+    }
+  });
+
+  // 17. rp_bind_native_project: empty seed conversation initialization & idempotency
+  await runTest('v1.2 rp_bind_native_project: empty seed conversation initialization & idempotency', async () => {
+    const seedRoot = join(rootTmp, 'seed-root');
+    const seedDataDir = join(rootTmp, 'seed-data');
+    const seedProjectsDir = join(rootTmp, 'seed-projects');
+    const seedBrainDir = join(rootTmp, 'seed-brain');
+    const seedDbPath = join(rootTmp, 'seed-summaries.db');
+    const seedTopic = join(seedRoot, '眼底队列初始化课题');
+    mkdirSync(seedTopic, { recursive: true });
+    mkdirSync(seedDataDir, { recursive: true });
+    mkdirSync(seedProjectsDir, { recursive: true });
+    mkdirSync(seedBrainDir, { recursive: true });
+
+    const dbSeed = new DatabaseSync(seedDbPath);
+    dbSeed.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT "",
+        source text NOT NULL DEFAULT "",
+        project_id text NOT NULL DEFAULT "",
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        not_fully_idle numeric NOT NULL DEFAULT 0,
+        killed numeric NOT NULL DEFAULT 0,
+        last_user_input_time datetime NOT NULL,
+        group_id text NOT NULL DEFAULT ""
+      );
+    `);
+    dbSeed.close();
+
+    const fakeCsrf = 'csrf-seed-secret-token-654';
+    const mockLs = await startMockLanguageServer(fakeCsrf, { sequentialIds: true });
+    const bridge = await startBridgeServer({
+      dataDir: seedDataDir,
+      lsAddress: mockLs.address,
+      csrfToken: fakeCsrf,
+    });
+
+    const client = new Client({ name: 'self-test-seed-client', version: '1.2.0' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [join(PLUGIN_ROOT, 'src', 'server.mjs')],
+      env: {
+        ...process.env,
+        RESEARCH_PROJECTS_DATA_DIR: seedDataDir,
+        RESEARCH_PROJECTS_PROJECTS_DIR: seedProjectsDir,
+        RESEARCH_PROJECTS_SUMMARIES_DB: seedDbPath,
+        RESEARCH_PROJECTS_BRAIN_DIR: seedBrainDir,
+        RESEARCH_PROJECTS_SIDECARS_DIR: sidecarsDir,
+        RESEARCH_PROJECTS_CONFIG_JSON: configJsonPath,
+        RESEARCH_PROJECTS_PLUGINS_DIR: pluginsDir,
+        RESEARCH_PROJECTS_ROOTS: seedRoot,
+        RESEARCH_PROJECTS_OPEN_DRY_RUN: '1',
+        RESEARCH_PROJECTS_SKIP_AGY_MODELS: '1',
+      },
+    });
+
+    try {
+      await client.connect(transport);
+      const boot = await client.callTool({ name: 'rp_bootstrap', arguments: {} });
+      const seedProj = boot.structuredContent.projects.find((p) => p.name === '眼底队列初始化课题');
+      assert.ok(seedProj);
+
+      const bind1 = await client.callTool({
+        name: 'rp_bind_native_project',
+        arguments: { projectId: seedProj.id },
+      });
+      assert.equal(bind1.structuredContent.ok, true);
+      assert.equal(bind1.structuredContent.created, true);
+      assert.equal(bind1.structuredContent.sidebarInitialized, true);
+      assert.equal(bind1.structuredContent.sidebarPendingReload, false);
+      assert.ok(bind1.structuredContent.seedConversation?.id);
+      assert.equal(mockLs.receivedRequests.length, 1);
+      assert.equal(mockLs.receivedRequests[0].body.projectId, bind1.structuredContent.nativeProjectId);
+      assert.equal(mockLs.receivedRequests[0].body.prompt, undefined, 'Seed conversation must NOT send prompt');
+
+      const detSeed = await client.callTool({
+        name: 'rp_get_project_detail',
+        arguments: { projectId: seedProj.id },
+      });
+      assert.equal(detSeed.structuredContent.conversations.length, 1);
+      assert.equal(detSeed.structuredContent.conversations[0].id, bind1.structuredContent.seedConversation.id);
+      assert.equal(detSeed.structuredContent.conversations[0].status, 'CASCADE_RUN_STATUS_IDLE');
+      assert.equal(detSeed.structuredContent.conversations[0].notFullyIdle, false);
+
+      // Second call must be idempotent and NOT call CreateConversation again
+      const bind2 = await client.callTool({
+        name: 'rp_bind_native_project',
+        arguments: { projectId: seedProj.id },
+      });
+      assert.equal(bind2.structuredContent.ok, true);
+      assert.equal(bind2.structuredContent.created, false);
+      assert.equal(bind2.structuredContent.alreadyLinked, true);
+      assert.equal(mockLs.receivedRequests.length, 1);
     } finally {
       await client.close();
       await bridge.close();

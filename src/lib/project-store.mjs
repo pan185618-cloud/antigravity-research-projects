@@ -107,7 +107,45 @@ function emptyStore() {
     overviewSort: DEFAULT_OVERVIEW_SORT,
     nativeMeta: {},
     customProjects: {},
+    conversationLinks: {},
   };
+}
+
+function normalizeConversationLinks(raw, maxItems = 1000) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [rawConvId, val] of Object.entries(raw)) {
+    const convId = String(rawConvId || '').trim().slice(0, 160);
+    if (!convId) continue;
+    let projectId = '';
+    let title = '';
+    let createdAt = '';
+    let isSeed = false;
+    if (typeof val === 'string') {
+      projectId = val.trim().slice(0, 160);
+    } else if (val && typeof val === 'object') {
+      projectId = String(val.projectId || '').trim().slice(0, 160);
+      title = String(val.title || '').trim().slice(0, 200);
+      createdAt = String(val.createdAt || '').trim().slice(0, 64);
+      isSeed = Boolean(val.isSeed);
+    }
+    if (!projectId) continue;
+    const ts = createdAt ? Date.parse(createdAt) : NaN;
+    entries.push({
+      convId,
+      value: isSeed ? { projectId, title, createdAt, isSeed: true } : { projectId, title, createdAt },
+      ts: Number.isFinite(ts) ? ts : 0,
+    });
+  }
+  if (entries.length > maxItems) {
+    entries.sort((a, b) => b.ts - a.ts);
+    entries.length = maxItems;
+  }
+  const out = {};
+  for (const item of entries) {
+    out[item.convId] = item.value;
+  }
+  return out;
 }
 
 function normalizeIdList(ids, maxItems = 200) {
@@ -268,6 +306,7 @@ export function readProjectStore(options = {}) {
         parsed && typeof parsed.customProjects === 'object' && parsed.customProjects !== null
           ? parsed.customProjects
           : {},
+      conversationLinks: normalizeConversationLinks(parsed?.conversationLinks),
     };
   } catch {
     return emptyStore();
@@ -287,6 +326,7 @@ export function writeProjectStore(store, options = {}) {
   const expandedProjectIds = normalizeIdList(store?.expandedProjectIds);
   const projectOrder = normalizeIdList(store?.projectOrder, 500);
   const overviewSort = normalizeOverviewSort(store?.overviewSort, DEFAULT_OVERVIEW_SORT);
+  const conversationLinks = normalizeConversationLinks(store?.conversationLinks);
   const safeStore = {
     version: 1,
     researchRoots,
@@ -297,9 +337,48 @@ export function writeProjectStore(store, options = {}) {
     overviewSort,
     nativeMeta: store?.nativeMeta || {},
     customProjects: store?.customProjects || {},
+    conversationLinks,
   };
   atomicWriteJson(storePath, safeStore);
   return safeStore;
+}
+
+export function getConversationLinks(storeData) {
+  return normalizeConversationLinks(storeData?.conversationLinks);
+}
+
+export function linkConversationToProject(dataDirOrOptions, conversationId, projectId, meta = {}) {
+  const cleanConvId = typeof conversationId === 'string' ? conversationId.trim().slice(0, 160) : '';
+  const cleanProjId = typeof projectId === 'string' ? projectId.trim().slice(0, 160) : '';
+  if (!cleanConvId || !cleanProjId) {
+    const err = new Error('conversationId and projectId are required.');
+    err.code = 'EINVAL';
+    throw err;
+  }
+  const opts = toStoreOptions(dataDirOrOptions);
+  const store = readProjectStore(opts);
+  const nextLinks = normalizeConversationLinks(store.conversationLinks);
+  const createdAt =
+    typeof meta?.createdAt === 'string' && meta.createdAt.trim()
+      ? meta.createdAt.trim().slice(0, 64)
+      : new Date().toISOString();
+  const title = typeof meta?.title === 'string' ? meta.title.trim().slice(0, 200) : '';
+  const isSeed = Boolean(meta?.isSeed);
+  nextLinks[cleanConvId] = isSeed
+    ? {
+        projectId: cleanProjId,
+        title,
+        createdAt,
+        isSeed: true,
+      }
+    : {
+        projectId: cleanProjId,
+        title,
+        createdAt,
+      };
+  store.conversationLinks = normalizeConversationLinks(nextLinks);
+  writeProjectStore(store, opts);
+  return store.conversationLinks[cleanConvId];
 }
 
 export function getUiState(storeData) {
@@ -942,6 +1021,13 @@ export function deleteCustomProject(projectId, options = {}) {
   store.pinnedOrder = normalizeIdList(store.pinnedOrder).filter((pid) => pid !== id);
   store.expandedProjectIds = normalizeIdList(store.expandedProjectIds).filter((pid) => pid !== id);
   store.projectOrder = normalizeIdList(store.projectOrder, 500).filter((pid) => pid !== id);
+  const nextLinks = {};
+  for (const [convId, entry] of Object.entries(normalizeConversationLinks(store.conversationLinks))) {
+    if (entry.projectId !== id) {
+      nextLinks[convId] = entry;
+    }
+  }
+  store.conversationLinks = nextLinks;
   writeProjectStore(store, options);
   return { deletedId: id };
 }

@@ -164,9 +164,27 @@ function renderComposerCard(state, detail, project) {
       </div>`
     : '';
 
+  const nativeBindBarHtml =
+    !project?.isNative &&
+    (project?.linkedNativeProjectIds || []).length === 0 &&
+    project?.primaryFolder
+      ? `<div class="rp-native-bind-bar" role="status">
+          <span class="rp-native-bind-text">尚未在 Antigravity 原生侧栏建组（发消息时将自动登记）</span>
+          <button
+            type="button"
+            class="rp-btn rp-btn-xs rp-btn-secondary"
+            data-action="bind-native-project"
+            ${state.bindingNativeProject ? 'disabled' : ''}
+          >
+            ${state.bindingNativeProject ? '登记中…' : '立即登记到原生左侧栏'}
+          </button>
+        </div>`
+      : '';
+
   return `
     <section class="rp-panel rp-composer" aria-label="新建项目对话">
       ${contextStripHtml}
+      ${nativeBindBarHtml}
       <textarea
         class="rp-composer-textarea"
         data-input="composer-prompt"
@@ -517,7 +535,11 @@ function renderRecentsPanel(state, detail, project) {
             data-conv-id="${escapeHtml(c.id)}"
           >
             <div class="rp-conv-head">
-              <div class="rp-conv-title">${escapeHtml(c.title)}</div>
+              <div class="rp-conv-title-row">
+                <div class="rp-conv-title">${escapeHtml(c.title)}</div>
+                ${c.isRunning ? '<span class="rp-conv-running-badge" title="对话正在运行中"><span class="rp-conv-running-dot" aria-hidden="true"></span>运行中</span>' : ''}
+                ${c.isOutsideProject ? '<span class="rp-conv-origin-tag" title="该对话位于 Antigravity 原生左侧栏底部 Conversations 中">原生 Conversations</span>' : ''}
+              </div>
               <div class="rp-conv-meta">
                 ${escapeHtml(formatRelativeTime(c.updatedAt))}
                 ${c.stepCount !== null ? ` · ${c.stepCount} 步` : ''}
